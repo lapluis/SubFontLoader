@@ -20,6 +20,10 @@ pub enum GuiTask {
         font_root: PathBuf,
         db_path: PathBuf,
     },
+    InspectIndex {
+        font_root: PathBuf,
+        db_path: PathBuf,
+    },
     UpdateIndex {
         font_root: PathBuf,
         db_path: PathBuf,
@@ -77,6 +81,7 @@ pub fn run_task(task: GuiTask) -> GuiEvent {
     let is_index_task = matches!(
         task,
         GuiTask::EnsureIndexOnStartup { .. }
+            | GuiTask::InspectIndex { .. }
             | GuiTask::UpdateIndex { .. }
             | GuiTask::SwitchFontRoot { .. }
     );
@@ -98,6 +103,12 @@ fn run_task_inner(task: GuiTask) -> Result<GuiEvent> {
     match task {
         GuiTask::EnsureIndexOnStartup { font_root, db_path } => {
             match ensure_index_on_startup(&font_root, &db_path)? {
+                FontIndexInspection::Ready(summary) => Ok(GuiEvent::IndexReady { summary }),
+                inspection => Ok(GuiEvent::IndexUnavailable { inspection }),
+            }
+        }
+        GuiTask::InspectIndex { font_root, db_path } => {
+            match inspect_index_status(&font_root, &db_path)? {
                 FontIndexInspection::Ready(summary) => Ok(GuiEvent::IndexReady { summary }),
                 inspection => Ok(GuiEvent::IndexUnavailable { inspection }),
             }
@@ -295,6 +306,24 @@ mod tests {
 
         assert!(matches!(inspection, FontIndexInspection::MissingMetadata));
         assert!(!db_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_task_reports_ready_index() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+
+        {
+            let mut index = FontIndex::open(&db_path)?;
+            index.rebuild_root(&font_root)?;
+        }
+
+        let event = run_task(GuiTask::InspectIndex { font_root, db_path });
+
+        assert!(matches!(event, GuiEvent::IndexReady { .. }));
         Ok(())
     }
 

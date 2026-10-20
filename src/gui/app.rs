@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use winsafe::{self as w, co, gui, prelude::*};
 
-use crate::session::FontSession;
+use crate::{font::index::FontIndexInspection, session::FontSession};
 
 use super::{
     commands,
@@ -235,23 +235,7 @@ impl MainWindow {
         self.wnd.hwnd().DragAcceptFiles(true);
         self.set_report_text("")?;
 
-        let auto_index = {
-            let mut state = state.lock().unwrap();
-            if state.config.auto_index_on_startup {
-                state.index_status = IndexStatus::Building;
-                true
-            } else {
-                state.index_status =
-                    match worker::inspect_index_status(&state.font_root, &state.db_path) {
-                        Ok(inspection) if state.db_path.exists() => {
-                            IndexStatus::from_inspection(inspection)
-                        }
-                        Ok(_) => IndexStatus::DisabledByConfig,
-                        Err(error) => IndexStatus::Failed(format!("{error:#}")),
-                    };
-                false
-            }
-        };
+        let auto_index = state.lock().unwrap().config.auto_index_on_startup;
         self.update_ui(&state.lock().unwrap());
 
         if auto_index {
@@ -261,8 +245,13 @@ impl MainWindow {
                 make_startup_index_task(&state),
                 Some(startup_inputs),
             );
-        } else if should_auto_load_startup(&state, &startup_inputs) {
-            self.start_load_inputs(state, startup_inputs);
+        } else {
+            self.start_index_task(
+                Arc::clone(&state),
+                IndexStatus::Inspecting,
+                make_inspect_task(&state),
+                Some(startup_inputs),
+            );
         }
 
         Ok(())
@@ -427,7 +416,14 @@ impl MainWindow {
                     state.index_status = IndexStatus::Failed(error);
                 }
                 GuiEvent::IndexUnavailable { inspection } => {
-                    state.index_status = IndexStatus::from_inspection(inspection);
+                    state.index_status = match inspection {
+                        FontIndexInspection::MissingMetadata
+                            if !state.config.auto_index_on_startup && !state.db_path.exists() =>
+                        {
+                            IndexStatus::DisabledByConfig
+                        }
+                        inspection => IndexStatus::from_inspection(inspection),
+                    };
                 }
                 GuiEvent::FontRootSwitched {
                     summary,
@@ -721,19 +717,20 @@ fn make_startup_index_task(state: &Arc<Mutex<AppState>>) -> GuiTask {
     }
 }
 
+fn make_inspect_task(state: &Arc<Mutex<AppState>>) -> GuiTask {
+    let state = state.lock().unwrap();
+    GuiTask::InspectIndex {
+        font_root: state.font_root.clone(),
+        db_path: state.db_path.clone(),
+    }
+}
+
 fn make_update_task(state: &Arc<Mutex<AppState>>) -> GuiTask {
     let state = state.lock().unwrap();
     GuiTask::UpdateIndex {
         font_root: state.font_root.clone(),
         db_path: state.db_path.clone(),
     }
-}
-
-fn should_auto_load_startup(state: &Arc<Mutex<AppState>>, startup_inputs: &[PathBuf]) -> bool {
-    let state = state.lock().unwrap();
-    state.config.auto_load_startup_subtitles
-        && state.index_status.is_ready()
-        && !startup_inputs.is_empty()
 }
 
 fn paths_equal(left: &Path, right: &Path) -> bool {

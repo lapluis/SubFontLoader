@@ -57,6 +57,7 @@ impl AppState {
 #[derive(Debug, Clone)]
 pub enum IndexStatus {
     Unknown,
+    Inspecting,
     DisabledByConfig,
     Missing,
     OutdatedSchema {
@@ -131,6 +132,7 @@ impl IndexStatus {
     pub fn status_text(&self) -> String {
         match self {
             Self::Unknown => "Index status: unknown".to_owned(),
+            Self::Inspecting => "Index status: checking".to_owned(),
             Self::DisabledByConfig => {
                 "Index status: startup indexing disabled; build the index before loading subtitles"
                     .to_owned()
