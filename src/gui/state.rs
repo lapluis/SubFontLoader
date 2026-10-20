@@ -16,8 +16,6 @@ pub struct AppState {
     pub db_path: PathBuf,
     pub index_status: IndexStatus,
     pub load_status: LoadStatus,
-    pub last_subtitle_inputs: Vec<PathBuf>,
-    pub last_view: Option<SubtitleLoadView>,
     pub font_session: Option<FontSession>,
     pub is_busy: bool,
 }
@@ -35,8 +33,6 @@ impl AppState {
             db_path,
             index_status: IndexStatus::Unknown,
             load_status: LoadStatus::Idle,
-            last_subtitle_inputs: Vec::new(),
-            last_view: None,
             font_session: Some(FontSession::new()),
             is_busy: false,
         }
@@ -170,12 +166,9 @@ impl IndexStatus {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum LoadStatus {
     Idle,
     AnalyzingSubtitles,
-    ResolvingFonts,
-    LoadingFonts,
     Loaded(SubtitleLoadView),
     UnloadFailed(String),
     Failed(String),
@@ -186,8 +179,6 @@ impl LoadStatus {
         match self {
             Self::Idle => "Load status: idle".to_owned(),
             Self::AnalyzingSubtitles => "Load status: analyzing subtitles".to_owned(),
-            Self::ResolvingFonts => "Load status: resolving fonts".to_owned(),
-            Self::LoadingFonts => "Load status: loading fonts".to_owned(),
             Self::Loaded(view) if view.failed_local_font_count > 0 => format!(
                 "Load complete: {} local, {} failed, {} system skipped, {} missing, {} declared unused",
                 view.loaded_local_font_count,

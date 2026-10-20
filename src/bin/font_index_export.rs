@@ -2,16 +2,11 @@ use std::{fs::File, io::Write, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use argh::FromArgs;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
-use serde::de::DeserializeOwned;
-use sub_font_loader::font::index::{FontFileIndexRecord, MetaRecord};
-
-const SCHEMA_VERSION: u32 = 5;
-const META_KEY: &str = "state";
-
-const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-const FORWARD_INDEX_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("forward_index");
-const REVERSE_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("reverse_index");
+use redb::{Database, ReadableDatabase, ReadableTable};
+use sub_font_loader::font::index::{
+    FORWARD_INDEX_TABLE, FontFileIndexRecord, META_KEY, META_TABLE, MetaRecord,
+    REVERSE_INDEX_TABLE, SCHEMA_VERSION, decode,
+};
 
 /// export the three redb font index tables beside the database
 #[derive(Debug, FromArgs)]
@@ -190,10 +185,4 @@ fn read_current_meta_record(read_txn: &redb::ReadTransaction) -> Result<MetaReco
     }
 
     Ok(meta)
-}
-
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let (value, _) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-        .context("failed to deserialize redb font index record")?;
-    Ok(value)
 }

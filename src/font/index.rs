@@ -18,14 +18,19 @@ use crate::discover;
 
 use super::{FontFileAnalysis, analyze_font_file};
 
-const SCHEMA_VERSION: u32 = 5;
-const META_KEY: &str = "state";
+/// Current redb index schema version.
+pub const SCHEMA_VERSION: u32 = 5;
+/// Key of the metadata record stored in [`META_TABLE`].
+pub const META_KEY: &str = "state";
 const INDEXED_NAME_IDS: &[u16] = &[1, 2, 4, 6, 16, 17];
 const REVERSE_NAME_IDS: &[u16] = &[1, 4, 6, 16];
 
-const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
-const FORWARD_INDEX_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("forward_index");
-const REVERSE_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("reverse_index");
+/// Redb table holding the [`MetaRecord`] under [`META_KEY`].
+pub const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+/// Redb table mapping relative font paths to [`FontFileIndexRecord`] values.
+pub const FORWARD_INDEX_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("forward_index");
+/// Redb table mapping normalized names to newline-separated relative paths.
+pub const REVERSE_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("reverse_index");
 
 pub struct FontIndex {
     db: Database,
@@ -1093,7 +1098,7 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
         .context("failed to serialize redb font index record")
 }
 
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     let (value, _) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
         .context("failed to deserialize redb font index record")?;
     Ok(value)

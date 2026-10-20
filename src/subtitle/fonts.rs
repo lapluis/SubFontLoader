@@ -293,4 +293,42 @@ mod tests {
                 .contains("failed to analyze any subtitle file")
         );
     }
+
+    #[test]
+    fn override_tags_add_inline_fonts_and_style_resets() {
+        let usage = analyze_ass_text(concat!(
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,Arial\n",
+            "Style: Alt,Times New Roman\n",
+            "Style: Unused,Comic Sans MS\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Default,{\\fnFancy Font}Hello {\\rAlt}world {\\fn}again\n",
+        ));
+
+        assert!(usage.required_fonts.contains("Arial"));
+        assert!(usage.required_fonts.contains("Fancy Font"));
+        assert!(usage.required_fonts.contains("Times New Roman"));
+        assert!(!usage.required_fonts.contains("Comic Sans MS"));
+        assert!(usage.declared_but_unused_fonts.contains("Comic Sans MS"));
+        assert!(usage.inline_fonts.contains("Fancy Font"));
+        assert!(usage.missing_styles.is_empty());
+    }
+
+    #[test]
+    fn unknown_style_falls_back_to_default_font() {
+        let usage = analyze_ass_text(concat!(
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,Arial\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Missing,hello\n",
+        ));
+
+        assert!(usage.missing_styles.contains("Missing"));
+        assert!(usage.required_fonts.contains("Arial"));
+        assert!(usage.declared_but_unused_fonts.is_empty());
+    }
 }

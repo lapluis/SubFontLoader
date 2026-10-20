@@ -273,8 +273,6 @@ impl MainWindow {
             state.font_root = new_root.clone();
             state.config.font_root = new_root.to_string_lossy().into_owned();
             state.config.save(&state.config_path)?;
-            state.last_view = None;
-            state.last_subtitle_inputs.clear();
             state.index_status = IndexStatus::Building;
             state.load_status = LoadStatus::Idle;
             state.is_busy = true;
@@ -334,7 +332,6 @@ impl MainWindow {
                 return;
             }
 
-            state.last_subtitle_inputs = inputs.clone();
             state.load_status = LoadStatus::AnalyzingSubtitles;
             state.is_busy = true;
             self.update_ui(&state);
@@ -456,7 +453,6 @@ impl MainWindow {
                 GuiEvent::FontsLoaded { view, session } => {
                     let rendered = view.render_text();
                     state.font_session = Some(session);
-                    state.last_view = Some(view.clone());
                     state.load_status = LoadStatus::Loaded(view);
                     let _ = self.set_report_text(&rendered);
                 }
