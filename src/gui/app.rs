@@ -61,16 +61,9 @@ impl MainWindow {
     ) -> w::AnyResult<i32> {
         let wnd = gui::WindowMain::new(gui::WindowMainOpts {
             title: commands::APP_TITLE,
-            size: gui::dpi(900, 650),
-            style: co::WS::CAPTION
-                | co::WS::SYSMENU
-                | co::WS::CLIPCHILDREN
-                | co::WS::BORDER
-                | co::WS::VISIBLE
-                | co::WS::SIZEBOX
-                | co::WS::MINIMIZEBOX
-                | co::WS::MAXIMIZEBOX,
-            ex_style: co::WS_EX::LEFT | co::WS_EX::ACCEPTFILES,
+            size: gui::dpi(WINDOW_SIZE.0, WINDOW_SIZE.1),
+            style: window_style(),
+            ex_style: window_ex_style(),
             ..Default::default()
         });
 
@@ -145,6 +138,15 @@ impl MainWindow {
     }
 
     fn events(&self, state: Arc<Mutex<AppState>>, startup_inputs: Vec<PathBuf>) {
+        let min_track_size = minimum_track_size();
+        self.wnd.on().wm_get_min_max_info(move |info| {
+            info.info.ptMinTrackSize = w::POINT {
+                x: min_track_size.0,
+                y: min_track_size.1,
+            };
+            Ok(())
+        });
+
         let app = self.clone();
         let state_for_create = Arc::clone(&state);
         self.wnd.on().wm_create(move |_| {
@@ -432,9 +434,35 @@ impl MainWindow {
                     session,
                     unloaded_count,
                 } => {
+                    let remaining = session.loaded_count();
                     state.font_session = Some(session);
-                    state.load_status = LoadStatus::Idle;
-                    let _ = self.set_report_text(&format!("Unloaded fonts: {unloaded_count}"));
+
+                    if remaining == 0 {
+                        state.load_status = LoadStatus::Idle;
+                        let _ = self.set_report_text(&format!("Unloaded fonts: {unloaded_count}"));
+                    } else {
+                        let message = format!(
+                            "{remaining} font(s) could not be unloaded; press Unload Fonts to retry"
+                        );
+                        state.load_status = LoadStatus::UnloadFailed(message.clone());
+                        let _ = self.set_report_text(&format!(
+                            "Unloaded fonts: {unloaded_count}\r\n{message}"
+                        ));
+                    }
+                }
+                GuiEvent::UnloadFailed { session, error } => {
+                    let remaining = session.loaded_count();
+                    state.font_session = Some(session);
+
+                    let message = if remaining > 0 {
+                        format!(
+                            "{error}; {remaining} font(s) remain loaded; press Unload Fonts to retry"
+                        )
+                    } else {
+                        format!("{error}; all fonts were removed from the session")
+                    };
+                    state.load_status = LoadStatus::UnloadFailed(message.clone());
+                    let _ = self.set_report_text(&format!("Failed to unload fonts: {message}"));
                 }
                 GuiEvent::Error(error) => {
                     if matches!(
@@ -566,6 +594,37 @@ impl MainWindow {
     }
 }
 
+const WINDOW_SIZE: (i32, i32) = (900, 650);
+
+fn window_style() -> co::WS {
+    co::WS::CAPTION
+        | co::WS::SYSMENU
+        | co::WS::CLIPCHILDREN
+        | co::WS::BORDER
+        | co::WS::VISIBLE
+        | co::WS::SIZEBOX
+        | co::WS::MINIMIZEBOX
+        | co::WS::MAXIMIZEBOX
+}
+
+fn window_ex_style() -> co::WS_EX {
+    co::WS_EX::LEFT | co::WS_EX::ACCEPTFILES
+}
+
+fn minimum_track_size() -> (i32, i32) {
+    let (width, height) = gui::dpi(WINDOW_SIZE.0, WINDOW_SIZE.1);
+    let client_rect = w::RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+
+    w::AdjustWindowRectEx(client_rect, window_style(), false, window_ex_style())
+        .map(|rect| (rect.right - rect.left, rect.bottom - rect.top))
+        .unwrap_or((width, height))
+}
+
 fn button(wnd: &gui::WindowMain, text: &'static str, x: i32, y: i32, width: i32) -> gui::Button {
     gui::Button::new(
         wnd,
@@ -652,8 +711,18 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::edit_multiline_text;
+    use super::{WINDOW_SIZE, edit_multiline_text, minimum_track_size};
     use std::borrow::Cow;
+    use winsafe::gui;
+
+    #[test]
+    fn minimum_track_size_covers_the_client_area() {
+        let (client_width, client_height) = gui::dpi(WINDOW_SIZE.0, WINDOW_SIZE.1);
+        let (min_width, min_height) = minimum_track_size();
+
+        assert!(min_width > client_width);
+        assert!(min_height > client_height);
+    }
 
     #[test]
     fn edit_multiline_text_converts_lf_to_crlf() {

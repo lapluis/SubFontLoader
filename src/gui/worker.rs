@@ -65,6 +65,10 @@ pub enum GuiEvent {
         session: FontSession,
         unloaded_count: usize,
     },
+    UnloadFailed {
+        session: FontSession,
+        error: String,
+    },
     Error(String),
 }
 
@@ -136,13 +140,16 @@ fn run_task_inner(task: GuiTask) -> Result<GuiEvent> {
                 session: current_session,
             })
         }
-        GuiTask::UnloadFonts { mut session } => {
-            let summary = session.unload_all().context("failed to unload fonts")?;
-            Ok(GuiEvent::FontsUnloaded {
+        GuiTask::UnloadFonts { mut session } => match session.unload_all() {
+            Ok(summary) => Ok(GuiEvent::FontsUnloaded {
                 session,
                 unloaded_count: summary.unloaded.len(),
-            })
-        }
+            }),
+            Err(error) => Ok(GuiEvent::UnloadFailed {
+                session,
+                error: format!("{error:#}"),
+            }),
+        },
     }
 }
 

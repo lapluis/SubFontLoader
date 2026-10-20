@@ -175,6 +175,7 @@ pub enum LoadStatus {
     ResolvingFonts,
     LoadingFonts,
     Loaded(SubtitleLoadView),
+    UnloadFailed(String),
     Failed(String),
 }
 
@@ -200,6 +201,7 @@ impl LoadStatus {
                 view.missing_alias_count,
                 view.declared_but_unused_alias_count
             ),
+            Self::UnloadFailed(error) => format!("Unload failed: {error}"),
             Self::Failed(error) => format!("Load failed: {error}"),
         }
     }
