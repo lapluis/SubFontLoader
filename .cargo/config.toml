@@ -2,5 +2,4 @@
 opt-level = 3
 strip = "symbols"
 lto = "fat"
-panic = "abort"
 codegen-units = 1

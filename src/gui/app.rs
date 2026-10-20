@@ -377,7 +377,15 @@ impl MainWindow {
         let app = self.clone();
 
         thread::spawn(move || {
-            let event = worker::run_task(task);
+            let event =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker::run_task(task)))
+                    .unwrap_or_else(|payload| {
+                        GuiEvent::Error(format!(
+                            "background task panicked: {}",
+                            panic_message(payload.as_ref())
+                        ))
+                    });
+
             dispatcher.run_ui_thread(move || {
                 app.apply_event(Arc::clone(&state), event, startup_inputs)?;
                 Ok(())
@@ -729,6 +737,16 @@ fn make_update_task(state: &Arc<Mutex<AppState>>) -> GuiTask {
     }
 }
 
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
 fn paths_equal(left: &Path, right: &Path) -> bool {
     left == right
         || left
@@ -738,9 +756,18 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{WINDOW_SIZE, edit_multiline_text, minimum_track_size};
+    use super::{WINDOW_SIZE, edit_multiline_text, minimum_track_size, panic_message};
     use std::borrow::Cow;
     use winsafe::gui;
+
+    #[test]
+    fn panic_message_reads_common_payloads() {
+        let str_payload: Box<dyn std::any::Any + Send> = Box::new("boom");
+        let string_payload: Box<dyn std::any::Any + Send> = Box::new("message".to_owned());
+
+        assert_eq!(panic_message(str_payload.as_ref()), "boom");
+        assert_eq!(panic_message(string_payload.as_ref()), "message");
+    }
 
     #[test]
     fn minimum_track_size_covers_the_client_area() {
