@@ -132,7 +132,19 @@ fn resolve_subtitles(command: ResolveSubtitlesCommand) -> Result<()> {
     let index = FontIndex::open(&db_path(command.db))?;
     let resolved = index.resolve_required_fonts(&report.required_fonts)?;
 
-    println!("Found {} subtitle file(s).", subtitles.len());
+    for failure in &report.failed_files {
+        eprintln!(
+            "Warning: failed to analyze {}: {}",
+            failure.path.display(),
+            failure.error
+        );
+    }
+
+    println!(
+        "Found {} subtitle file(s), {} unreadable.",
+        subtitles.len(),
+        report.failed_files.len()
+    );
     print_set("Required fonts", &report.required_fonts);
     print_set("Declared but unused", &report.declared_but_unused_fonts);
     print_resolve_report(&resolved);

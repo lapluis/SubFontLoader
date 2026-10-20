@@ -37,7 +37,19 @@ fn main() -> Result<()> {
 
     let report = subtitle::analyze_subtitle_font_report(&subtitles)?;
 
-    println!("Found {} subtitle file(s).", subtitles.len());
+    for failure in &report.failed_files {
+        eprintln!(
+            "Warning: failed to analyze {}: {}",
+            failure.path.display(),
+            failure.error
+        );
+    }
+
+    println!(
+        "Found {} subtitle file(s), {} unreadable.",
+        subtitles.len(),
+        report.failed_files.len()
+    );
     print_set("Required fonts", &report.required_fonts);
     print_set("Declared but unused", &report.declared_but_unused_fonts);
 

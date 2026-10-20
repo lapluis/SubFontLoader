@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Result, bail};
 
 use super::{ass, encoding};
 
@@ -16,9 +16,16 @@ pub struct SubtitleFontUsage {
     pub missing_styles: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleFileError {
+    pub path: PathBuf,
+    pub error: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubtitleFontReport {
     pub files: BTreeMap<PathBuf, SubtitleFontUsage>,
+    pub failed_files: Vec<SubtitleFileError>,
     pub declared_fonts: BTreeSet<String>,
     pub required_fonts: BTreeSet<String>,
     pub declared_but_unused_fonts: BTreeSet<String>,
@@ -60,14 +67,29 @@ pub fn analyze_subtitle_font_report(paths: &[PathBuf]) -> Result<SubtitleFontRep
     let mut report = SubtitleFontReport::default();
 
     for path in paths {
-        let usage = analyze_subtitle_fonts(path)
-            .with_context(|| format!("failed to analyze {}", path.display()))?;
+        match analyze_subtitle_fonts(path) {
+            Ok(usage) => {
+                extend_ci(&mut report.declared_fonts, &usage.declared_fonts);
+                extend_ci(&mut report.required_fonts, &usage.required_fonts);
+                extend_ci(&mut report.inline_fonts, &usage.inline_fonts);
+                extend_ci(&mut report.missing_styles, &usage.missing_styles);
+                report.files.insert(path.clone(), usage);
+            }
+            Err(error) => report.failed_files.push(SubtitleFileError {
+                path: path.clone(),
+                error: format!("{error:#}"),
+            }),
+        }
+    }
 
-        extend_ci(&mut report.declared_fonts, &usage.declared_fonts);
-        extend_ci(&mut report.required_fonts, &usage.required_fonts);
-        extend_ci(&mut report.inline_fonts, &usage.inline_fonts);
-        extend_ci(&mut report.missing_styles, &usage.missing_styles);
-        report.files.insert(path.clone(), usage);
+    if report.files.is_empty() && !report.failed_files.is_empty() {
+        let details = report
+            .failed_files
+            .iter()
+            .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("failed to analyze any subtitle file:\n{details}");
     }
 
     report.declared_but_unused_fonts =
@@ -224,4 +246,51 @@ fn contains_ci(values: &BTreeSet<String>, value: &str) -> bool {
     values
         .iter()
         .any(|existing| existing.eq_ignore_ascii_case(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf};
+
+    use super::*;
+
+    #[test]
+    fn report_skips_unreadable_files() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let good = temp_dir.path().join("good.ass");
+        fs::write(
+            &good,
+            concat!(
+                "[V4+ Styles]\n",
+                "Format: Name, Fontname\n",
+                "Style: Default,Arial\n",
+                "[Events]\n",
+                "Format: Style, Text\n",
+                "Dialogue: Default,hello\n",
+            ),
+        )?;
+        let missing = temp_dir.path().join("missing.ass");
+
+        let report = analyze_subtitle_font_report(&[good.clone(), missing.clone()])?;
+
+        assert_eq!(report.files.len(), 1);
+        assert!(report.files.contains_key(&good));
+        assert_eq!(report.failed_files.len(), 1);
+        assert_eq!(report.failed_files[0].path, missing);
+        assert!(report.required_fonts.contains("Arial"));
+        Ok(())
+    }
+
+    #[test]
+    fn report_fails_only_when_every_file_is_unreadable() {
+        let missing = PathBuf::from("definitely-missing.ass");
+
+        let error = analyze_subtitle_font_report(&[missing]).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed to analyze any subtitle file")
+        );
+    }
 }

@@ -234,7 +234,7 @@ fn load_subtitles(
         .load_fonts(resolve_report.unique_font_paths.clone())
         .context("failed to load resolved local fonts")?;
 
-    let view = SubtitleLoadView::from_resolve_report(
+    let mut view = SubtitleLoadView::from_resolve_report(
         subtitles.len(),
         required_alias_count,
         declared_but_unused_aliases,
@@ -242,6 +242,11 @@ fn load_subtitles(
         resolve_report,
         &load_summary,
     );
+    view.failed_subtitle_files = font_report
+        .failed_files
+        .iter()
+        .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
+        .collect();
 
     Ok(SubtitleLoadResult { view })
 }

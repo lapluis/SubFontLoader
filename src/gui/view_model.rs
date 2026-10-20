@@ -16,6 +16,7 @@ pub struct SubtitleLoadView {
     pub missing_alias_count: usize,
     pub local_groups: Vec<LocalFontGroup>,
     pub failed_local_fonts: Vec<FailedLocalFont>,
+    pub failed_subtitle_files: Vec<String>,
     pub declared_but_unused_aliases: Vec<String>,
     pub system_aliases: Vec<String>,
     pub missing_aliases: Vec<String>,
@@ -89,6 +90,7 @@ impl SubtitleLoadView {
             missing_alias_count,
             local_groups,
             failed_local_fonts,
+            failed_subtitle_files: Vec::new(),
             declared_but_unused_aliases,
             system_aliases,
             missing_aliases,
@@ -106,6 +108,15 @@ impl SubtitleLoadView {
             push_line(
                 &mut output,
                 format!("Failed local fonts: {}", self.failed_local_font_count),
+            );
+        }
+        if !self.failed_subtitle_files.is_empty() {
+            push_line(
+                &mut output,
+                format!(
+                    "Failed subtitle files: {}",
+                    self.failed_subtitle_files.len()
+                ),
             );
         }
         push_line(
@@ -157,6 +168,14 @@ impl SubtitleLoadView {
                 for line in failure.error.lines() {
                     push_line(&mut output, format!("  {line}"));
                 }
+            }
+            output.push('\n');
+        }
+
+        if !self.failed_subtitle_files.is_empty() {
+            push_line(&mut output, "[SUBTITLE FILES FAILED]".to_owned());
+            for failure in &self.failed_subtitle_files {
+                push_line(&mut output, format!("- {failure}"));
             }
             output.push('\n');
         }
@@ -315,6 +334,19 @@ mod tests {
         assert!(rendered.contains("[LOCAL LOAD FAILED]\n"));
         assert!(rendered.contains("- Beta.ttf\n"));
         assert!(rendered.contains("  failed to add font resource\n"));
+    }
+
+    #[test]
+    fn render_text_lists_failed_subtitle_files() {
+        let view = SubtitleLoadView {
+            failed_subtitle_files: vec!["bad.ass: failed to read bad.ass".to_owned()],
+            ..Default::default()
+        };
+
+        let rendered = view.render_text();
+
+        assert!(rendered.contains("Failed subtitle files: 1\n"));
+        assert!(rendered.contains("[SUBTITLE FILES FAILED]\n- bad.ass: failed to read bad.ass\n"));
     }
 
     fn font_match(path: &Path, matched_name: &str, name_kind: &str) -> FontMatch {
