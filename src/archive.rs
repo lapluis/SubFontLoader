@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{self, BufWriter},
+    io::{self, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -8,11 +8,106 @@ use anyhow::{Context, Result, bail};
 use tempfile::{Builder, TempDir};
 use zip::ZipArchive;
 
+const MAX_ARCHIVE_ENTRIES: usize = 20_000;
+const MAX_ENTRY_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TOTAL_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveType {
     Zip,
     SevenZip,
     Rar,
+}
+
+struct ExtractionBudget {
+    entries: usize,
+    total_bytes: u64,
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl ExtractionBudget {
+    fn new() -> Self {
+        Self {
+            entries: 0,
+            total_bytes: 0,
+            max_entries: MAX_ARCHIVE_ENTRIES,
+            max_entry_bytes: MAX_ENTRY_UNPACKED_BYTES,
+            max_total_bytes: MAX_TOTAL_EXTRACTED_BYTES,
+        }
+    }
+
+    fn check_entry(&mut self, entry_name: &str, unpacked_size: u64) -> Result<()> {
+        self.entries += 1;
+
+        if self.entries > self.max_entries {
+            bail!("archive contains more than {} entries", self.max_entries);
+        }
+
+        if unpacked_size > self.max_entry_bytes {
+            bail!(
+                "archive entry {entry_name} exceeds the {}-byte size limit",
+                self.max_entry_bytes
+            );
+        }
+
+        if self.total_bytes.saturating_add(unpacked_size) > self.max_total_bytes {
+            bail!(
+                "archive exceeds the {}-byte extracted size limit",
+                self.max_total_bytes
+            );
+        }
+
+        Ok(())
+    }
+
+    fn add_written(&mut self, written: u64) -> Result<()> {
+        self.total_bytes = self.total_bytes.saturating_add(written);
+
+        if self.total_bytes > self.max_total_bytes {
+            bail!(
+                "archive exceeds the {}-byte extracted size limit",
+                self.max_total_bytes
+            );
+        }
+
+        Ok(())
+    }
+
+    fn remaining(&self) -> u64 {
+        self.max_total_bytes.saturating_sub(self.total_bytes)
+    }
+
+    #[cfg(test)]
+    fn with_limits(max_entries: usize, max_entry_bytes: u64, max_total_bytes: u64) -> Self {
+        Self {
+            entries: 0,
+            total_bytes: 0,
+            max_entries,
+            max_entry_bytes,
+            max_total_bytes,
+        }
+    }
+}
+
+fn copy_entry<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    budget: &mut ExtractionBudget,
+) -> Result<u64> {
+    let allowed = budget.remaining();
+    let written = io::copy(&mut reader.take(allowed.saturating_add(1)), writer)?;
+
+    if written > allowed {
+        bail!(
+            "archive exceeds the {}-byte extracted size limit",
+            budget.max_total_bytes
+        );
+    }
+
+    budget.add_written(written)?;
+    Ok(written)
 }
 
 pub struct ArchiveExtraction {
@@ -82,6 +177,7 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
         .with_context(|| format!("failed to open ZIP archive {}", archive.display()))?;
     let mut archive_reader = ZipArchive::new(source)
         .with_context(|| format!("failed to read ZIP archive {}", archive.display()))?;
+    let mut budget = ExtractionBudget::new();
 
     for index in 0..archive_reader.len() {
         let mut entry = archive_reader
@@ -92,6 +188,7 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
             bail!("ZIP entry has an unsafe path: {entry_name}");
         };
         let output_path = destination.join(relative_path);
+        budget.check_entry(&entry_name, entry.size())?;
 
         if entry.is_dir() {
             fs::create_dir_all(&output_path).with_context(|| {
@@ -108,7 +205,7 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
                 output_path.display()
             )
         })?;
-        io::copy(&mut entry, &mut output).with_context(|| {
+        copy_entry(&mut entry, &mut output, &mut budget).with_context(|| {
             format!(
                 "failed to extract ZIP entry {entry_name} to {}",
                 output_path.display()
@@ -120,8 +217,13 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
 }
 
 pub fn extract_7z(archive: &Path, destination: &Path) -> Result<()> {
+    let mut budget = ExtractionBudget::new();
+
     sevenz_rust2::decompress_file_with_extract_fn(archive, destination, |entry, reader, _| {
         let output_path = safe_destination_io(destination, Path::new(entry.name()))?;
+        budget
+            .check_entry(entry.name(), entry.size())
+            .map_err(anyhow_to_io)?;
 
         if entry.is_directory() {
             fs::create_dir_all(&output_path).map_err(|error| {
@@ -144,12 +246,21 @@ pub fn extract_7z(archive: &Path, destination: &Path) -> Result<()> {
             )
         })?;
         let mut output = BufWriter::new(output);
-        io::copy(reader, &mut output).map_err(|error| {
+        copy_entry(reader, &mut output, &mut budget).map_err(|error| {
             io_error_with_context(
-                error,
+                anyhow_to_io(error),
                 format!(
                     "failed to extract 7z entry {} to {}",
                     entry.name(),
+                    output_path.display()
+                ),
+            )
+        })?;
+        output.flush().map_err(|error| {
+            io_error_with_context(
+                error,
+                format!(
+                    "failed to finish extracted 7z file {}",
                     output_path.display()
                 ),
             )
@@ -164,13 +275,17 @@ pub fn extract_rar(archive: &Path, destination: &Path) -> Result<()> {
     let mut cursor = unrar_ng::Archive::new(archive)
         .open_for_processing()
         .with_context(|| format!("failed to open RAR archive {}", archive.display()))?;
+    let mut budget = ExtractionBudget::new();
 
     while let Some(entry_cursor) = cursor
         .read_header()
         .with_context(|| format!("failed to read RAR header from {}", archive.display()))?
     {
-        let entry_name = entry_cursor.entry().filename.clone();
-        let is_directory = entry_cursor.entry().is_directory();
+        let entry = entry_cursor.entry();
+        let entry_name = entry.filename.clone();
+        let is_directory = entry.is_directory();
+        let unpacked_size = entry.unpacked_size;
+        budget.check_entry(&entry_name.to_string_lossy(), unpacked_size)?;
         let output_path = safe_destination(destination, &entry_name)?;
 
         if is_directory {
@@ -195,6 +310,7 @@ pub fn extract_rar(archive: &Path, destination: &Path) -> Result<()> {
                 output_path.display()
             )
         })?;
+        budget.add_written(unpacked_size)?;
     }
 
     Ok(())
@@ -263,4 +379,70 @@ fn create_parent_dirs_io(path: &Path) -> io::Result<()> {
 
 fn io_error_with_context(error: io::Error, context: String) -> io::Error {
     io::Error::new(error.kind(), format!("{context}: {error}"))
+}
+
+fn anyhow_to_io(error: anyhow::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_relative_path_accepts_nested_paths() {
+        let path = safe_relative_path(Path::new("fonts/Sub Font/A.ttf")).unwrap();
+
+        assert_eq!(path, PathBuf::from("fonts").join("Sub Font").join("A.ttf"));
+    }
+
+    #[test]
+    fn safe_relative_path_skips_current_dir_components() {
+        let path = safe_relative_path(Path::new("./fonts/A.ttf")).unwrap();
+
+        assert_eq!(path, PathBuf::from("fonts").join("A.ttf"));
+    }
+
+    #[test]
+    fn safe_relative_path_rejects_parent_traversal() {
+        assert!(safe_relative_path(Path::new("../evil.ttf")).is_err());
+        assert!(safe_relative_path(Path::new("fonts/../../evil.ttf")).is_err());
+    }
+
+    #[test]
+    fn safe_relative_path_rejects_absolute_paths() {
+        assert!(safe_relative_path(Path::new("\\evil.ttf")).is_err());
+        assert!(safe_relative_path(Path::new("C:\\evil.ttf")).is_err());
+    }
+
+    #[test]
+    fn safe_relative_path_rejects_empty_paths() {
+        assert!(safe_relative_path(Path::new("")).is_err());
+        assert!(safe_relative_path(Path::new("./")).is_err());
+    }
+
+    #[test]
+    fn budget_rejects_excessive_entry_count() {
+        let mut budget = ExtractionBudget::with_limits(1, 100, 100);
+
+        assert!(budget.check_entry("a.ttf", 1).is_ok());
+        assert!(budget.check_entry("b.ttf", 1).is_err());
+    }
+
+    #[test]
+    fn budget_rejects_oversized_entries() {
+        let mut budget = ExtractionBudget::with_limits(10, 10, 100);
+
+        assert!(budget.check_entry("big.ttf", 11).is_err());
+    }
+
+    #[test]
+    fn budget_rejects_excessive_total_size() {
+        let mut budget = ExtractionBudget::with_limits(10, 10, 15);
+
+        assert!(budget.check_entry("a.ttf", 10).is_ok());
+        budget.add_written(10).unwrap();
+        assert!(budget.check_entry("b.ttf", 10).is_err());
+        assert!(budget.add_written(10).is_err());
+    }
 }
