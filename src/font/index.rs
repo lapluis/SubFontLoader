@@ -987,7 +987,6 @@ fn encode_reverse_paths(paths: &BTreeSet<String>) -> String {
 fn decode_reverse_paths(value: &str) -> Vec<String> {
     value
         .lines()
-        .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .collect()
@@ -1272,6 +1271,31 @@ mod tests {
         let decoded = decode_reverse_paths(&encoded);
 
         assert_eq!(decoded, vec!["Family-Regular.ttf".to_owned()]);
+    }
+
+    #[test]
+    fn query_finds_font_paths_with_surrounding_spaces() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+        let root_path = canonicalize_font_root(&font_root)?;
+
+        let mut records = BTreeMap::new();
+        records.insert(
+            " Spaced Font.ttf".to_owned(),
+            record(vec![name("Spaced Family", 1, 400, false, 0)]),
+        );
+        let meta = build_meta_record(&root_path, 0, records.iter());
+        let index = FontIndex::open(&db_path)?;
+        index.write_rebuilt_index(&meta, &records)?;
+
+        let matches = index.query_name("Spaced Family")?;
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].relative_path, " Spaced Font.ttf");
+        assert_eq!(matches[0].font_path, root_path.join(" Spaced Font.ttf"));
+        Ok(())
     }
 
     #[test]
