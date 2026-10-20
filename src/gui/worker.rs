@@ -56,6 +56,7 @@ pub enum GuiEvent {
         summary: ScanSummary,
         session: FontSession,
         unloaded_count: usize,
+        unload_error: Option<String>,
     },
     FontsLoaded {
         view: SubtitleLoadView,
@@ -110,15 +111,20 @@ fn run_task_inner(task: GuiTask) -> Result<GuiEvent> {
             font_root,
             db_path,
         } => {
-            let unload_summary = old_session
+            let loaded_before = old_session.loaded_count();
+            let unload_error = old_session
                 .unload_all()
-                .context("failed to unload fonts before switching font directory")?;
+                .err()
+                .map(|error| format!("{error:#}"));
+            let unloaded_count = loaded_before.saturating_sub(old_session.loaded_count());
+
             let mut index = FontIndex::open(&db_path)?;
             let summary = index.rebuild_root(&font_root)?;
             Ok(GuiEvent::FontRootSwitched {
                 summary,
-                session: FontSession::new(),
-                unloaded_count: unload_summary.unloaded.len(),
+                session: old_session,
+                unloaded_count,
+                unload_error,
             })
         }
         GuiTask::LoadSubtitleInputs {
@@ -156,16 +162,16 @@ fn run_task_inner(task: GuiTask) -> Result<GuiEvent> {
 fn ensure_index_on_startup(font_root: &Path, db_path: &Path) -> Result<FontIndexInspection> {
     let font_root = canonicalize_font_root(font_root)?;
 
-    match inspect_index_status(&font_root, db_path)? {
-        FontIndexInspection::Ready(summary) => Ok(FontIndexInspection::Ready(summary)),
-        FontIndexInspection::RootMismatch { .. } | FontIndexInspection::MissingMetadata => {
-            let mut index = FontIndex::open(db_path)?;
-            index
-                .rebuild_root(&font_root)
-                .map(FontIndexInspection::Ready)
-        }
-        inspection @ FontIndexInspection::OutdatedSchema { .. } => Ok(inspection),
+    if let FontIndexInspection::OutdatedSchema { schema_version } =
+        inspect_index_status(&font_root, db_path)?
+    {
+        return Ok(FontIndexInspection::OutdatedSchema { schema_version });
     }
+
+    let mut index = FontIndex::open(db_path)?;
+    index
+        .update_bound_root(&font_root)
+        .map(FontIndexInspection::Ready)
 }
 
 fn update_index(font_root: &Path, db_path: &Path) -> Result<ScanSummary> {
@@ -269,10 +275,7 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs, thread,
-        time::{Duration, SystemTime},
-    };
+    use std::{fs, path::PathBuf};
 
     use super::*;
 
@@ -291,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_with_matching_index_does_not_modify_database() -> Result<()> {
+    fn startup_with_matching_index_indexes_new_fonts() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let font_root = temp_dir.path().join("fonts");
         let db_path = temp_dir.path().join("font_index.redb");
@@ -302,17 +305,43 @@ mod tests {
             index.rebuild_root(&font_root)?;
         }
 
-        let before_modified = modified_at(&db_path)?;
-        thread::sleep(Duration::from_millis(20));
+        let Some(source_font) = first_system_font() else {
+            return Ok(());
+        };
+        let added_font = font_root.join("added.ttf");
+        fs::copy(source_font, &added_font)?;
 
         let inspection = ensure_index_on_startup(&font_root, &db_path)?;
+        let FontIndexInspection::Ready(summary) = inspection else {
+            anyhow::bail!("expected a ready inspection, got {inspection:?}");
+        };
 
-        assert!(matches!(inspection, FontIndexInspection::Ready(_)));
-        assert_eq!(before_modified, modified_at(&db_path)?);
+        assert_eq!(summary.scanned_files, 1);
+        assert_eq!(summary.indexed_files, 1);
+        assert_eq!(summary.failed_files, 0);
+
+        let analysis = crate::font::analyze_font_file(&added_font)?;
+        let family = analysis
+            .faces
+            .first()
+            .and_then(|face| face.family_name.clone())
+            .expect("system font has a family name");
+        let index = FontIndex::open(&db_path)?;
+        assert!(!index.query_name(&family)?.is_empty());
         Ok(())
     }
 
-    fn modified_at(path: &Path) -> Result<SystemTime> {
-        Ok(fs::metadata(path)?.modified()?)
+    fn first_system_font() -> Option<PathBuf> {
+        let fonts_dir = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+
+        fs::read_dir(fonts_dir)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("ttf"))
+            })
     }
 }

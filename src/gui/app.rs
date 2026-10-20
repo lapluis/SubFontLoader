@@ -25,7 +25,20 @@ pub fn run() -> Result<()> {
         .context("current executable has no parent directory")?
         .to_path_buf();
     let config_path = exe_dir.join(commands::CONFIG_FILE_NAME);
-    let config = GuiConfig::load(&config_path)?;
+    let config = match GuiConfig::load(&config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            let _ = w::HWND::NULL.MessageBox(
+                &format!(
+                    "Failed to load the config file, using defaults for this session.\r\n{}\r\n\r\n{error:#}",
+                    config_path.display()
+                ),
+                commands::APP_TITLE,
+                co::MB::OK | co::MB::ICONWARNING,
+            );
+            GuiConfig::default()
+        }
+    };
 
     if !config_path.exists() {
         config.save(&config_path)?;
@@ -41,6 +54,11 @@ pub fn run() -> Result<()> {
 
     MainWindow::create_and_run(state, startup_inputs).map_err(|error| anyhow::anyhow!(error))?;
     Ok(())
+}
+
+pub fn show_startup_error(message: &str) {
+    let text = format!("Sub Font Loader failed to start:\r\n\r\n{message}");
+    let _ = w::HWND::NULL.MessageBox(&text, commands::APP_TITLE, co::MB::OK | co::MB::ICONERROR);
 }
 
 #[derive(Clone)]
@@ -415,13 +433,29 @@ impl MainWindow {
                     summary,
                     session,
                     unloaded_count,
+                    unload_error,
                 } => {
+                    let remaining = session.loaded_count();
                     state.font_session = Some(session);
                     state.index_status = IndexStatus::from_summary(&summary);
-                    state.load_status = LoadStatus::Idle;
-                    let _ = self.set_report_text(&format!(
-                        "Font directory switched.\r\nUnloaded fonts: {unloaded_count}"
-                    ));
+
+                    let mut report =
+                        format!("Font directory switched.\r\nUnloaded fonts: {unloaded_count}");
+                    if let Some(error) = unload_error {
+                        report.push_str(&format!("\r\nUnload error: {error}"));
+                    }
+
+                    if remaining > 0 {
+                        let message = format!(
+                            "{remaining} font(s) could not be unloaded; press Unload Fonts to retry"
+                        );
+                        state.load_status = LoadStatus::UnloadFailed(message.clone());
+                        report.push_str(&format!("\r\n{message}"));
+                    } else {
+                        state.load_status = LoadStatus::Idle;
+                    }
+
+                    let _ = self.set_report_text(&report);
                 }
                 GuiEvent::FontsLoaded { view, session } => {
                     let rendered = view.render_text();

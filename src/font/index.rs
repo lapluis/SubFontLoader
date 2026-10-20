@@ -248,18 +248,30 @@ impl FontIndex {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
 
-            if let Some(existing) = existing_records.remove(&font_path.relative_path)
-                && index_record_matches_file(&existing, file_size, modified_at, &extension)
-            {
-                summary.skipped_unchanged_files += 1;
-                summary.indexed_files += 1;
-                next_records.insert(font_path.relative_path, existing);
-                continue;
-            }
+            let existing = existing_records.remove(&font_path.relative_path);
+            let existing = match existing {
+                Some(existing)
+                    if index_record_matches_file(&existing, file_size, modified_at, &extension) =>
+                {
+                    summary.skipped_unchanged_files += 1;
+                    summary.indexed_files += 1;
+                    next_records.insert(font_path.relative_path, existing);
+                    continue;
+                }
+                existing => existing,
+            };
 
-            if let Some(record) = analyze_index_record(&font_path.path, &mut summary)? {
-                summary.indexed_files += 1;
-                next_records.insert(font_path.relative_path, record);
+            match analyze_index_record(&font_path.path, &mut summary)? {
+                Some(record) => {
+                    summary.indexed_files += 1;
+                    next_records.insert(font_path.relative_path, record);
+                }
+                None => {
+                    if let Some(existing) = existing {
+                        summary.indexed_files += 1;
+                        next_records.insert(font_path.relative_path, existing);
+                    }
+                }
             }
         }
 
@@ -1161,10 +1173,12 @@ fn system_time_to_unix_timestamp_nanos(value: SystemTime) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        FontFileIndexRecord, FontNameRecord, build_reverse_index_records, decode_reverse_paths,
+        FontFileIndexRecord, FontIndex, FontNameRecord, build_meta_record,
+        build_reverse_index_records, canonicalize_font_root, decode_reverse_paths,
         encode_reverse_paths,
     };
     use std::collections::BTreeMap;
+    use std::fs;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -1258,6 +1272,38 @@ mod tests {
         let decoded = decode_reverse_paths(&encoded);
 
         assert_eq!(decoded, vec!["Family-Regular.ttf".to_owned()]);
+    }
+
+    #[test]
+    fn update_keeps_existing_record_when_reanalysis_fails() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+        fs::write(font_root.join("broken.ttf"), b"not a font")?;
+
+        let mut index = FontIndex::open(&db_path)?;
+        let root_path = canonicalize_font_root(&font_root)?;
+        let mut records = BTreeMap::new();
+        records.insert(
+            "broken.ttf".to_owned(),
+            record(vec![name("Broken Family", 1, 400, false, 0)]),
+        );
+        let meta = build_meta_record(&root_path, 0, records.iter());
+        index.write_rebuilt_index(&meta, &records)?;
+
+        let summary = index.update_bound_root(&font_root)?;
+
+        assert_eq!(summary.failed_files, 1);
+        assert_eq!(summary.indexed_files, 1);
+        let records = index.read_forward_records()?;
+        assert_eq!(
+            records
+                .get("broken.ttf")
+                .map(|record| record.names[0].name.as_str()),
+            Some("Broken Family")
+        );
+        Ok(())
     }
 
     #[test]

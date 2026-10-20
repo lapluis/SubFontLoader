@@ -6,4 +6,4 @@ mod system_fonts;
 mod view_model;
 mod worker;
 
-pub use app::run;
+pub use app::{run, show_startup_error};
