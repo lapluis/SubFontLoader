@@ -20,7 +20,7 @@ Inspired by [yzwduck/FontLoaderSub](https://github.com/yzwduck/FontLoaderSub).
 ## Requirements
 
 - Windows **ONLY**
-- Rust toolchain with Cargo
+- Rust toolchain with Cargo (Rust 1.88 or newer)
 
 ## Build
 
@@ -56,7 +56,9 @@ Options:
 
 - `--no-recursive`: scan only the top level of the input directory or extracted archive
 - `--no-hold`: unload immediately after loading instead of waiting
-- `--keep-extracted`: keep the temporary extraction directory for archive input
+- `--keep-extracted`: keep the temporary extraction directory for archive input; the kept path is printed
+
+Archive inputs are limited to 20,000 entries, 512 MiB per extracted entry, and 4 GiB total extracted size.
 
 ### `system_font_families`
 
@@ -138,6 +140,14 @@ cargo run --bin font_index -- export-csv --db font_index.redb names.csv
 ```
 
 The index normalizes font names with Unicode NFKC normalization, whitespace collapse, case folding, and leading `@` removal. Index updates compare file path, size, and nanosecond modification time, skip unchanged files, remove files that disappeared from the scan root, and analyze only new or modified font files. Reverse lookup maps normalized family, full, and PostScript names to deduplicated font file paths; subfamily names are retained in the forward index for inspection.
+
+### `font_index_export`
+
+Export the raw redb index tables beside the database as `meta.json`, `forward_index.csv`, and `reverse_index.csv`.
+
+```powershell
+cargo run --bin font_index_export -- font_index.redb
+```
 
 ### `sub_font_loader_gui`
 

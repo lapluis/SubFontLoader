@@ -41,6 +41,14 @@ fn run(cli: Cli) -> Result<()> {
     let input = cli.input.unwrap_or_else(|| PathBuf::from("."));
     let prepared = input::prepare_input(&input, cli.keep_extracted)
         .with_context(|| format!("failed to prepare input {}", input.display()))?;
+
+    if cli.keep_extracted && input.is_file() {
+        println!(
+            "Extracted archive kept at: {}",
+            prepared.scan_root().display()
+        );
+    }
+
     let discovered = discover::discover_fonts(prepared.scan_root(), !cli.no_recursive)
         .with_context(|| {
             format!(
