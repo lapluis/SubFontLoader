@@ -1,26 +1,35 @@
 # Sub Font Loader
 
-Sub Font Loader is a Windows-focused Rust toolkit for working with fonts used by ASS/SSA subtitles. It can inspect subtitle files for required font families, analyze font name aliases, build a local redb index of fonts, and temporarily load font files so other Windows programs can see them.
+Sub Font Loader is a Windows-only Rust toolkit for fonts used by ASS/SSA subtitles. It inspects subtitle files for the font families they need, analyzes font name aliases, builds a local redb index of fonts, and temporarily registers font files with Windows so other applications can see them. It ships both CLI tools and a native GUI.
 
-Inspired by [yzwduck/FontLoaderSub](https://github.com/yzwduck/FontLoaderSub).
+## Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Build](#build)
+- [Quick start](#quick-start)
+- [Binaries](#binaries)
+- [Library layout](#library-layout)
+- [Development](#development)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
 
 ## Features
 
 - Discover supported font files: `.ttf`, `.otf`, and `.ttc`
 - Discover supported subtitle files: `.ass` and `.ssa`
 - Extract font bundles from `.zip`, `.7z`, and `.rar` archives
-- Temporarily register fonts with Windows and unload them on exit
 - Parse ASS/SSA styles and override tags such as `\fn` and `\r`
 - Analyze font family, full-name, and PostScript-name aliases
 - Store searchable font names in a redb index
-- Use a native Windows GUI to index a font directory, resolve subtitle fonts,
-  and temporarily load only the local fonts that are needed
-- Export font index name data to CSV
+- Temporarily register fonts with Windows and unload them on exit
+- Use a native Windows GUI to index a font directory, resolve subtitle fonts, and temporarily load only the local fonts that are needed
+- Export index data as name CSV or raw table dumps
 
 ## Requirements
 
 - Windows **ONLY**
-- Rust toolchain with Cargo (Rust 1.88 or newer)
+- Rust 1.88 or newer with Cargo, using the MSVC target (`x86_64-pc-windows-msvc`)
 
 ## Build
 
@@ -32,7 +41,39 @@ cargo build --release --target x86_64-pc-windows-msvc
 
 The compiled binaries are written under `target\x86_64-pc-windows-msvc\release\`.
 
+## Quick start
+
+1. Index your local font library:
+
+   ```powershell
+   cargo run --bin font_index -- scan D:\Fonts
+   ```
+
+2. Check which subtitle fonts are required and which are missing:
+
+   ```powershell
+   cargo run --bin font_index -- resolve-subtitles .\subs
+   ```
+
+3. Temporarily load a folder or release archive of fonts while muxing, previewing, or rendering:
+
+   ```powershell
+   cargo run --bin font_loader -- .\fonts
+   ```
+
 ## Binaries
+
+Run any binary with `cargo run --bin <name> -- [args]`. Release builds produce the same set under `target\x86_64-pc-windows-msvc\release\`.
+
+| Binary | Purpose |
+| --- | --- |
+| `font_loader` | Temporarily load fonts from a directory or archive |
+| `system_font_families` | List font families visible through Windows GDI |
+| `subtitle_fonts` | Report fonts required by ASS/SSA files without loading them |
+| `font_analysis` | Inspect font name-table aliases and optionally export them as CSV |
+| `font_index` | Scan, query, resolve, and export the redb font index |
+| `font_index_export` | Dump the raw redb index tables as JSON/CSV |
+| `sub_font_loader_gui` | Native GUI for indexing, resolving, and loading fonts |
 
 ### `font_loader`
 
@@ -95,6 +136,8 @@ The report includes:
 - Inline fonts from override tags
 - Missing styles referenced by dialogue lines
 
+Unreadable subtitle files are reported as warnings and skipped; the command fails only when no file can be analyzed.
+
 ### `font_analysis`
 
 Analyze font files and print or export the aliases found in their name tables.
@@ -139,7 +182,9 @@ Export indexed names:
 cargo run --bin font_index -- export-csv --db font_index.redb names.csv
 ```
 
-The index normalizes font names with Unicode NFKC normalization, whitespace collapse, case folding, and leading `@` removal. Index updates compare file path, size, and nanosecond modification time, skip unchanged files, remove files that disappeared from the scan root, and analyze only new or modified font files. Reverse lookup maps normalized family, full, and PostScript names to deduplicated font file paths; subfamily names are retained in the forward index for inspection.
+The index normalizes font names with Unicode NFKC normalization, whitespace collapse, case folding, and leading `@` removal. Reverse lookup maps normalized family, full, and PostScript names to deduplicated font file paths; subfamily names are retained in the forward index for inspection.
+
+`scan` always rebuilds the index. Incremental updates, used by the GUI's startup check and Update Index button, compare file path, size, and nanosecond modification time, skip unchanged files, remove files that disappeared from the scan root, and analyze only new or modified font files.
 
 ### `font_index_export`
 
@@ -157,7 +202,25 @@ Open the native Windows GUI:
 cargo run --bin sub_font_loader_gui
 ```
 
-The GUI stores `sub_font_loader.toml` and `font_index.redb` next to the GUI executable. If `font_root` is empty in the config file, the executable directory is used as the default font directory. By default the GUI updates the index on startup, auto-loads subtitle inputs passed through argv, and skips local fonts whose names are already available from system-installed fonts. Switching the font directory rebuilds the index for the new root; the Update Index button performs incremental updates for the current root. The Load Subtitles button changes to Unload Fonts after a load completes, and additional loads or drag-and-drop inputs are ignored until the current load is unloaded. The window enforces a minimum size so controls stay visible when resized. Fonts that fail to unload stay in the session, and pressing Unload Fonts again retries them.
+Subtitle files or directories can be passed on startup:
+
+```powershell
+cargo run --bin sub_font_loader_gui -- .\subs
+```
+
+The GUI stores `sub_font_loader.toml` and `font_index.redb` next to the GUI executable.
+
+Behavior:
+
+- On startup it checks the index and applies incremental updates when `auto_index_on_startup` is enabled.
+- Subtitle inputs passed through argv are auto-loaded when `auto_load_startup_subtitles` is enabled.
+- With `avoid_system_fonts`, aliases already provided by system-installed fonts are skipped.
+- Switching the font directory rebuilds the index for the new root; Update Index performs an incremental update for the current root.
+- The Load Subtitles button changes to Unload Fonts after a load completes, and additional loads or drag-and-drop inputs are ignored until the current load is unloaded.
+- The window enforces a minimum size so controls stay visible when resized.
+- Fonts that fail to unload stay in the session, and pressing Unload Fonts again retries them.
+
+Configuration (`sub_font_loader.toml`):
 
 ```toml
 font_root = ""
@@ -166,27 +229,14 @@ auto_load_startup_subtitles = true
 avoid_system_fonts = true
 ```
 
-## Typical Workflow
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `font_root` | `""` | Font directory to index; empty uses the executable directory |
+| `auto_index_on_startup` | `true` | Check for index updates when the GUI starts |
+| `auto_load_startup_subtitles` | `true` | Auto-load subtitle inputs passed on the command line |
+| `avoid_system_fonts` | `true` | Skip local fonts whose aliases already exist in Windows font directories |
 
-1. Index your local font library:
-
-   ```powershell
-   cargo run --bin font_index -- scan D:\Fonts
-   ```
-
-2. Check which subtitle fonts are required and which are missing:
-
-   ```powershell
-   cargo run --bin font_index -- resolve-subtitles .\subs
-   ```
-
-3. Temporarily load a folder or release archive of fonts while muxing, previewing, or rendering:
-   
-   ```powershell
-   cargo run --bin font_loader -- .\fonts
-   ```
-
-## Library Layout
+## Library layout
 
 - `archive`: safe extraction for ZIP, 7z, and RAR inputs
 - `discover`: recursive and top-level font discovery
@@ -196,3 +246,21 @@ avoid_system_fonts = true
 - `input`: directory/archive preparation
 - `session`: load/unload lifecycle management
 - `subtitle`: ASS/SSA parsing and font usage analysis
+
+## Development
+
+Run these checks before submitting changes:
+
+```powershell
+cargo test
+cargo clippy --all-targets
+cargo fmt --check
+```
+
+## License
+
+This project is licensed under the GNU General Public License v3.0 only. See [LICENSE](LICENSE).
+
+## Acknowledgements
+
+Inspired by [yzwduck/FontLoaderSub](https://github.com/yzwduck/FontLoaderSub).
