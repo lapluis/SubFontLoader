@@ -649,6 +649,8 @@ impl MainWindow {
             return;
         }
 
+        let input_kind = discover::classify_dropped_inputs(&inputs);
+
         let task = {
             let mut state = state.lock().unwrap();
             if state.is_busy {
@@ -664,26 +666,52 @@ impl MainWindow {
                 return;
             }
 
-            if !state.index_status.is_ready() {
-                let message = state.index_status.load_block_message();
-                state.load_status = LoadStatus::Failed(message.clone());
-                state.last_notice = Some((RowKind::Failed, message.clone()));
-                self.update_ui(&mut state);
-                dialogs::show_message(self.wnd.hwnd(), &message);
-                return;
-            }
+            match input_kind {
+                discover::DroppedInputKind::FontFiles => {
+                    state.load_status = LoadStatus::LoadingFonts;
+                    state.status_hint = None;
+                    state.is_busy = true;
+                    self.update_ui(&mut state);
 
-            state.load_status = LoadStatus::AnalyzingSubtitles;
-            state.status_hint = None;
-            state.is_busy = true;
-            self.update_ui(&mut state);
+                    GuiTask::LoadDirectFontFiles {
+                        paths: inputs,
+                        current_session: state.font_session.take().unwrap_or_default(),
+                    }
+                }
+                discover::DroppedInputKind::FontArchive => {
+                    state.load_status = LoadStatus::LoadingFonts;
+                    state.status_hint = None;
+                    state.is_busy = true;
+                    self.update_ui(&mut state);
 
-            GuiTask::LoadSubtitleInputs {
-                inputs,
-                font_root: state.font_root.clone(),
-                db_path: state.db_path.clone(),
-                avoid_system_fonts: state.config.avoid_system_fonts,
-                current_session: state.font_session.take().unwrap_or_default(),
+                    GuiTask::LoadDirectFontArchive {
+                        archive_path: inputs.into_iter().next().expect("font archive path"),
+                        current_session: state.font_session.take().unwrap_or_default(),
+                    }
+                }
+                discover::DroppedInputKind::Subtitles => {
+                    if !state.index_status.is_ready() {
+                        let message = state.index_status.load_block_message();
+                        state.load_status = LoadStatus::Failed(message.clone());
+                        state.last_notice = Some((RowKind::Failed, message.clone()));
+                        self.update_ui(&mut state);
+                        dialogs::show_message(self.wnd.hwnd(), &message);
+                        return;
+                    }
+
+                    state.load_status = LoadStatus::AnalyzingSubtitles;
+                    state.status_hint = None;
+                    state.is_busy = true;
+                    self.update_ui(&mut state);
+
+                    GuiTask::LoadSubtitleInputs {
+                        inputs,
+                        font_root: state.font_root.clone(),
+                        db_path: state.db_path.clone(),
+                        avoid_system_fonts: state.config.avoid_system_fonts,
+                        current_session: state.font_session.take().unwrap_or_default(),
+                    }
+                }
             }
         };
 

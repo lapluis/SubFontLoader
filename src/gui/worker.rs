@@ -36,6 +36,14 @@ pub enum GuiTask {
         avoid_system_fonts: bool,
         current_session: FontSession,
     },
+    LoadDirectFontFiles {
+        paths: Vec<PathBuf>,
+        current_session: FontSession,
+    },
+    LoadDirectFontArchive {
+        archive_path: PathBuf,
+        current_session: FontSession,
+    },
     UnloadFonts {
         session: FontSession,
     },
@@ -169,6 +177,34 @@ where
                 .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
                 .collect();
 
+            Ok(GuiEvent::FontsLoaded {
+                view,
+                session: current_session,
+            })
+        }
+        GuiTask::LoadDirectFontFiles {
+            paths,
+            mut current_session,
+        } => {
+            let outcome = service::load_direct_font_files(&paths, &mut current_session)?;
+            let view = SubtitleLoadView::from_direct_font_load(
+                outcome.loaded_groups,
+                outcome.failed_fonts,
+            );
+            Ok(GuiEvent::FontsLoaded {
+                view,
+                session: current_session,
+            })
+        }
+        GuiTask::LoadDirectFontArchive {
+            archive_path,
+            mut current_session,
+        } => {
+            let outcome = service::load_direct_font_archive(&archive_path, &mut current_session)?;
+            let view = SubtitleLoadView::from_direct_font_load(
+                outcome.loaded_groups,
+                outcome.failed_fonts,
+            );
             Ok(GuiEvent::FontsLoaded {
                 view,
                 session: current_session,
@@ -313,6 +349,44 @@ mod tests {
             view.missing_aliases,
             vec!["Unindexed Missing Font".to_owned()]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn load_direct_font_archive_validates_loads_and_unloads() -> Result<()> {
+        use std::io::Write;
+
+        let Some(source_font) = first_system_font() else {
+            return Ok(());
+        };
+        let font_bytes = fs::read(&source_font)?;
+
+        let temp_dir = tempfile::tempdir()?;
+        let zip_path = temp_dir.path().join("Episode01 [Fonts].zip");
+        {
+            let file = fs::File::create(&zip_path)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("Sample.ttf", options)?;
+            writer.write_all(&font_bytes)?;
+            writer.finish()?;
+        }
+
+        let event = run_task(GuiTask::LoadDirectFontArchive {
+            archive_path: zip_path,
+            current_session: FontSession::new(),
+        });
+
+        let GuiEvent::FontsLoaded { view, mut session } = event else {
+            anyhow::bail!("expected FontsLoaded, got {event:?}");
+        };
+        assert_eq!(view.loaded_local_font_count, 1);
+        assert_eq!(view.failed_local_font_count, 0);
+        assert_eq!(session.loaded_count(), 1);
+
+        let unload = session.unload_all()?;
+        assert_eq!(unload.unloaded.len(), 1);
+        assert_eq!(session.loaded_count(), 0);
         Ok(())
     }
 

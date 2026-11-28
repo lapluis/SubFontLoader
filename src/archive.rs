@@ -123,6 +123,15 @@ pub struct ArchiveExtraction {
     temp_dir: Option<TempDir>,
 }
 
+impl std::fmt::Debug for ArchiveExtraction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveExtraction")
+            .field("root", &self.root)
+            .field("managed_temp_dir", &self.temp_dir.is_some())
+            .finish()
+    }
+}
+
 impl ArchiveExtraction {
     pub fn root(&self) -> &Path {
         &self.root

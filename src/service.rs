@@ -1,19 +1,29 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 
 use crate::{
     discover,
     font::{
+        self,
         index::{
             FontIndex, FontIndexInspection, IndexProgress, ResolveReport, ScanSummary,
             canonicalize_font_root, inspect_existing_index, normalize_font_name,
         },
         system as system_fonts,
     },
-    font_loader::{FontSession, LoadSummary},
+    font_loader::{FailedFont, FontSession, LoadSummary},
     subtitle::{self, SubtitleFileError},
 };
+
+#[derive(Debug)]
+pub struct DirectFontLoadOutcome {
+    pub loaded_groups: Vec<(PathBuf, Vec<String>)>,
+    pub failed_fonts: Vec<FailedFont>,
+}
 
 #[derive(Debug)]
 pub struct SubtitleLoadOutcome {
@@ -147,4 +157,104 @@ pub fn resolve_and_load_subtitles(
         failed_subtitle_files: font_report.failed_files,
         warnings: prepared.warnings,
     })
+}
+
+pub fn load_direct_font_files(
+    paths: &[PathBuf],
+    session: &mut FontSession,
+) -> Result<DirectFontLoadOutcome> {
+    if paths.is_empty() {
+        bail!("no font files were provided");
+    }
+
+    let mut valid_paths = Vec::new();
+    let mut aliases_by_path = BTreeMap::<PathBuf, Vec<String>>::new();
+    let mut failed_fonts = Vec::new();
+
+    for path in paths {
+        if !path.is_file() || !discover::is_supported_font(path) {
+            failed_fonts.push(FailedFont {
+                path: path.clone(),
+                error: "unsupported font file; expected .ttf, .otf, or .ttc".to_owned(),
+            });
+            continue;
+        }
+
+        match font::analyze_font_file(path) {
+            Ok(analysis) => {
+                let mut aliases = Vec::new();
+                for face in &analysis.faces {
+                    if let Some(family) = &face.family_name {
+                        push_unique_alias(&mut aliases, family.clone());
+                    } else if let Some(full) = &face.full_name {
+                        push_unique_alias(&mut aliases, full.clone());
+                    } else {
+                        for alias in &face.aliases {
+                            push_unique_alias(&mut aliases, alias.value.clone());
+                        }
+                    }
+                }
+                if aliases.is_empty()
+                    && let Some(file_name) = path.file_name()
+                {
+                    aliases.push(file_name.to_string_lossy().into_owned());
+                }
+
+                valid_paths.push(path.clone());
+                aliases_by_path.insert(path.clone(), aliases);
+            }
+            Err(error) => failed_fonts.push(FailedFont {
+                path: path.clone(),
+                error: format!("{error:#}"),
+            }),
+        }
+    }
+
+    if valid_paths.is_empty() {
+        let details = failed_fonts
+            .iter()
+            .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("no valid font files to load:\n{details}");
+    }
+
+    let load_summary = session
+        .load_fonts(valid_paths)
+        .context("failed to load font files")?;
+
+    let loaded_groups = load_summary
+        .loaded
+        .into_iter()
+        .map(|loaded| {
+            let aliases = aliases_by_path.remove(&loaded.path).unwrap_or_default();
+            (loaded.path, aliases)
+        })
+        .collect();
+    failed_fonts.extend(load_summary.failed);
+
+    Ok(DirectFontLoadOutcome {
+        loaded_groups,
+        failed_fonts,
+    })
+}
+
+pub fn load_direct_font_archive(
+    archive_path: &Path,
+    session: &mut FontSession,
+) -> Result<DirectFontLoadOutcome> {
+    let prepared = discover::prepare_direct_font_archive(archive_path)?;
+    let outcome = load_direct_font_files(&prepared.paths, session)?;
+
+    if session.loaded_count() > 0 {
+        session.attach_extractions(prepared.extractions);
+    }
+
+    Ok(outcome)
+}
+
+fn push_unique_alias(aliases: &mut Vec<String>, alias: String) {
+    if !aliases.iter().any(|existing| existing == &alias) {
+        aliases.push(alias);
+    }
 }

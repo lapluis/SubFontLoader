@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -104,6 +105,110 @@ pub fn is_supported_font(path: &Path) -> bool {
         extension.to_ascii_lowercase().as_str(),
         "ttf" | "otf" | "ttc"
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedInputKind {
+    FontFiles,
+    FontArchive,
+    Subtitles,
+}
+
+pub struct PreparedDirectFonts {
+    pub paths: Vec<PathBuf>,
+    pub extractions: Vec<ArchiveExtraction>,
+}
+
+pub fn is_font_archive_name(path: &Path) -> bool {
+    if !archive::is_supported_archive(path) {
+        return false;
+    }
+
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.ends_with("[Fonts]"))
+}
+
+pub fn classify_dropped_inputs(inputs: &[PathBuf]) -> DroppedInputKind {
+    if !inputs.is_empty()
+        && inputs
+            .iter()
+            .all(|path| path.is_file() && is_supported_font(path))
+    {
+        return DroppedInputKind::FontFiles;
+    }
+
+    if inputs.len() == 1 && inputs[0].is_file() && is_font_archive_name(&inputs[0]) {
+        return DroppedInputKind::FontArchive;
+    }
+
+    DroppedInputKind::Subtitles
+}
+
+pub fn prepare_direct_font_archive(archive_path: &Path) -> Result<PreparedDirectFonts> {
+    if !is_font_archive_name(archive_path) {
+        bail!(
+            "font archive name must end with [Fonts].<ext>: {}",
+            archive_path.display()
+        );
+    }
+
+    let extraction = archive::extract_to_temp(archive_path)
+        .with_context(|| format!("failed to extract font archive {}", archive_path.display()))?;
+
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(extraction.root()).with_context(|| {
+        format!(
+            "failed to inspect extracted font archive {}",
+            archive_path.display()
+        )
+    })? {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed to read entry in extracted font archive {}",
+                archive_path.display()
+            )
+        })?;
+        let entry_path = entry.path();
+        let file_type = entry.file_type().with_context(|| {
+            format!(
+                "failed to inspect entry {} in font archive {}",
+                entry_path.display(),
+                archive_path.display()
+            )
+        })?;
+
+        if file_type.is_dir() {
+            bail!(
+                "font archive {} must contain font files directly at the root without subdirectories",
+                archive_path.display()
+            );
+        }
+
+        if !file_type.is_file() || !is_supported_font(&entry_path) {
+            let name = entry.file_name();
+            bail!(
+                "font archive {} contains unsupported entry: {}",
+                archive_path.display(),
+                name.to_string_lossy()
+            );
+        }
+
+        paths.push(entry_path);
+    }
+
+    if paths.is_empty() {
+        bail!(
+            "font archive {} contains no supported font files (.ttf, .otf, .ttc)",
+            archive_path.display()
+        );
+    }
+
+    paths.sort();
+    Ok(PreparedDirectFonts {
+        paths,
+        extractions: vec![extraction],
+    })
 }
 
 pub struct PreparedSubtitleInputs {
@@ -260,6 +365,101 @@ mod tests {
         assert!(prepared.paths.is_empty());
         assert_eq!(prepared.warnings.len(), 1);
         assert!(prepared.warnings[0].contains("does not exist"));
+        Ok(())
+    }
+
+    #[test]
+    fn classify_dropped_inputs_detects_font_files_and_font_archives() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_a = temp_dir.path().join("A.ttf");
+        let font_b = temp_dir.path().join("B.otf");
+        let font_archive = temp_dir.path().join("Show [Fonts].zip");
+        let sub_archive = temp_dir.path().join("Show [Subs].zip");
+        let sub_file = temp_dir.path().join("ep01.ass");
+
+        for path in [&font_a, &font_b, &font_archive, &sub_archive, &sub_file] {
+            fs::write(path, b"dummy")?;
+        }
+
+        assert_eq!(
+            classify_dropped_inputs(std::slice::from_ref(&font_a)),
+            DroppedInputKind::FontFiles
+        );
+        assert_eq!(
+            classify_dropped_inputs(&[font_a.clone(), font_b]),
+            DroppedInputKind::FontFiles
+        );
+        assert_eq!(
+            classify_dropped_inputs(&[font_archive]),
+            DroppedInputKind::FontArchive
+        );
+        assert_eq!(
+            classify_dropped_inputs(&[sub_archive]),
+            DroppedInputKind::Subtitles
+        );
+        assert_eq!(
+            classify_dropped_inputs(&[font_a, sub_file]),
+            DroppedInputKind::Subtitles
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_direct_font_archive_accepts_flat_font_zip() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let zip_path = temp_dir.path().join("Anime [Fonts].zip");
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("Alpha.ttf", options)?;
+            writer.write_all(b"dummy font a")?;
+            writer.start_file("Beta.otf", options)?;
+            writer.write_all(b"dummy font b")?;
+            writer.finish()?;
+        }
+
+        let prepared = prepare_direct_font_archive(&zip_path)?;
+        assert_eq!(prepared.paths.len(), 2);
+        assert!(prepared.paths[0].ends_with("Alpha.ttf"));
+        assert!(prepared.paths[1].ends_with("Beta.otf"));
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_direct_font_archive_rejects_nested_directories_and_non_fonts() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+
+        let nested_zip = temp_dir.path().join("Nested [Fonts].zip");
+        {
+            let file = File::create(&nested_zip)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("Fonts/Alpha.ttf", options)?;
+            writer.write_all(b"dummy font")?;
+            writer.finish()?;
+        }
+        let nested_err = prepare_direct_font_archive(&nested_zip)
+            .err()
+            .expect("nested archive should fail");
+        assert!(nested_err.to_string().contains("without subdirectories"));
+
+        let mixed_zip = temp_dir.path().join("Mixed [Fonts].zip");
+        {
+            let file = File::create(&mixed_zip)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("Alpha.ttf", options)?;
+            writer.write_all(b"dummy font")?;
+            writer.start_file("readme.txt", options)?;
+            writer.write_all(b"not a font")?;
+            writer.finish()?;
+        }
+        let mixed_err = prepare_direct_font_archive(&mixed_zip)
+            .err()
+            .expect("mixed archive should fail");
+        assert!(mixed_err.to_string().contains("unsupported entry"));
+
         Ok(())
     }
 }

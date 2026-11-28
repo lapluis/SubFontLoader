@@ -3,7 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{font::index::ResolveReport, session::LoadSummary};
+use crate::{
+    font::index::ResolveReport,
+    font_loader::{FailedFont, LoadSummary},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResultFilter {
@@ -124,6 +127,35 @@ impl SubtitleLoadView {
             declared_but_unused_aliases,
             system_aliases,
             missing_aliases,
+        }
+    }
+
+    pub fn from_direct_font_load(
+        loaded_groups: Vec<(PathBuf, Vec<String>)>,
+        failed_fonts: Vec<FailedFont>,
+    ) -> Self {
+        let local_groups = loaded_groups
+            .into_iter()
+            .map(|(font_path, aliases)| LocalFontGroup {
+                font_path,
+                loaded: true,
+                aliases,
+            })
+            .collect::<Vec<_>>();
+        let failed_local_fonts = failed_fonts
+            .into_iter()
+            .map(|failure| FailedLocalFont {
+                font_path: failure.path,
+                error: failure.error,
+            })
+            .collect::<Vec<_>>();
+
+        Self {
+            loaded_local_font_count: local_groups.len(),
+            failed_local_font_count: failed_local_fonts.len(),
+            local_groups,
+            failed_local_fonts,
+            ..Self::default()
         }
     }
 
@@ -262,6 +294,11 @@ impl SubtitleLoadView {
         if failed > 0 {
             parts.push(format!("{failed} failed"));
         }
+
+        if self.subtitle_count == 0 && self.required_alias_count == 0 {
+            return format!("{}  (direct font load)", parts.join("  |  "));
+        }
+
         parts.push(format!("{} missing", self.missing_alias_count));
         parts.push(format!(
             "{} system skipped",
@@ -397,9 +434,9 @@ pub fn overview_rows(
     rows.push(ResultRow {
         kind: RowKind::Info,
         status: "Tip".to_owned(),
-        item: "Drag & Drop Subtitles".to_owned(),
-        detail: "Drop .ass, .ssa, .zip, .7z, or .rar files anywhere in the window".to_owned(),
-        location: "Auto-resolves required fonts".to_owned(),
+        item: "Drag & Drop Subtitles or Fonts".to_owned(),
+        detail: "Drop .ass/.ssa/archives to resolve, or drop .ttf/.otf/.ttc or *[Fonts] archive to load directly".to_owned(),
+        location: "Auto-detects input type".to_owned(),
     });
     rows.push(ResultRow {
         kind: RowKind::Info,

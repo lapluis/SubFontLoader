@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::archive::ArchiveExtraction;
+
 use super::windows;
 
 #[derive(Debug, Clone)]
@@ -30,11 +32,19 @@ pub struct UnloadSummary {
 #[derive(Debug, Default)]
 pub struct FontSession {
     loaded: Vec<LoadedFont>,
+    extractions: Vec<ArchiveExtraction>,
 }
 
 impl FontSession {
     pub fn new() -> Self {
-        Self { loaded: Vec::new() }
+        Self {
+            loaded: Vec::new(),
+            extractions: Vec::new(),
+        }
+    }
+
+    pub fn attach_extractions(&mut self, extractions: Vec<ArchiveExtraction>) {
+        self.extractions.extend(extractions);
     }
 
     pub fn load_fonts<I>(&mut self, paths: I) -> Result<LoadSummary>
@@ -71,6 +81,10 @@ impl FontSession {
         if !summary.unloaded.is_empty() || !summary.failed.is_empty() {
             windows::broadcast_font_change()
                 .context("failed to broadcast font-change notification after unloading fonts")?;
+        }
+
+        if self.loaded.is_empty() {
+            self.extractions.clear();
         }
 
         Ok(summary)
@@ -139,6 +153,7 @@ mod tests {
                     path: PathBuf::from(path),
                 })
                 .collect(),
+            extractions: Vec::new(),
         }
     }
 

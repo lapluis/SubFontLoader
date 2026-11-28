@@ -80,6 +80,7 @@ impl AppState {
             LoadStatus::AnalyzingSubtitles => {
                 "Analyzing subtitle files and resolving required fonts...".to_owned()
             }
+            LoadStatus::LoadingFonts => "Checking and loading font files...".to_owned(),
             LoadStatus::Loaded(view) => view.summary_banner(),
             LoadStatus::UnloadFailed(error) => {
                 format!("Unload incomplete: {}", collapse_single_line(error))
@@ -347,6 +348,7 @@ impl IndexStatus {
 pub enum LoadStatus {
     Idle,
     AnalyzingSubtitles,
+    LoadingFonts,
     Loaded(SubtitleLoadView),
     UnloadFailed(String),
     Failed(String),
@@ -357,6 +359,7 @@ impl LoadStatus {
         match self {
             Self::Idle => "Load status: idle".to_owned(),
             Self::AnalyzingSubtitles => "Load status: analyzing subtitles".to_owned(),
+            Self::LoadingFonts => "Load status: loading fonts".to_owned(),
             Self::Loaded(view) if view.failed_local_font_count > 0 => format!(
                 "Load complete: {} local, {} failed, {} system skipped, {} missing, {} declared unused",
                 view.loaded_local_font_count,
