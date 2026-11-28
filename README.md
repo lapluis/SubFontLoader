@@ -242,13 +242,12 @@ avoid_system_fonts = true
 ## Library layout
 
 - `archive`: safe extraction for ZIP, 7z, and RAR inputs
-- `discover`: recursive and top-level font discovery
-- `font`: font name-table analysis and redb indexing
-- `font_loader`: Windows font registration wrappers
-- `gui`: Windows-only native GUI and background worker orchestration
-- `input`: directory/archive preparation
-- `session`: load/unload lifecycle management
-- `subtitle`: ASS/SSA parsing and font usage analysis
+- `discover`: directory/archive input preparation and font/subtitle discovery
+- `font`: font name-table analysis, system font alias scanning, and redb indexing
+- `font_loader`: Windows GDI font registration/enumeration wrappers and session lifecycle management
+- `service`: cross-module indexing and subtitle font resolution/loading workflows
+- `subtitle`: ASS/SSA encoding detection, parsing, and font usage analysis
+- `gui` (`gui` feature, enabled by default): Windows-only native GUI and background worker orchestration
 
 ## Development
 

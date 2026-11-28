@@ -15,7 +15,7 @@ const ALIAS_NAME_IDS: &[u16] = &[
     name_id::FULL_NAME,
     name_id::POST_SCRIPT_NAME,
 ];
-const INDEX_NAME_IDS: &[u16] = &[
+pub(crate) const INDEX_NAME_IDS: &[u16] = &[
     name_id::FAMILY,
     name_id::SUBFAMILY,
     name_id::FULL_NAME,

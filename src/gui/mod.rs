@@ -1,8 +1,9 @@
 mod app;
 mod commands;
 mod config;
+mod dialogs;
+mod layout;
 mod state;
-mod system_fonts;
 mod view_model;
 mod worker;
 

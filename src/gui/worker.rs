@@ -1,18 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 
 use crate::{
-    discover,
-    font::index::{
-        FontIndex, FontIndexInspection, IndexProgress, ScanSummary, canonicalize_font_root,
-        inspect_existing_index, normalize_font_name,
-    },
-    session::FontSession,
-    subtitle,
+    font::index::{FontIndex, FontIndexInspection, IndexProgress, ScanSummary},
+    font_loader::FontSession,
+    service,
 };
 
-use super::{system_fonts, view_model::SubtitleLoadView};
+use super::view_model::SubtitleLoadView;
 
 #[derive(Debug)]
 pub enum GuiTask {
@@ -103,29 +99,25 @@ where
     }
 }
 
-pub fn inspect_index_status(font_root: &Path, db_path: &Path) -> Result<FontIndexInspection> {
-    inspect_existing_index(db_path, font_root)
-}
-
 fn run_task_inner<F>(task: GuiTask, on_progress: F) -> Result<GuiEvent>
 where
     F: FnMut(IndexProgress),
 {
     match task {
         GuiTask::EnsureIndexOnStartup { font_root, db_path } => {
-            match ensure_index_on_startup(&font_root, &db_path, on_progress)? {
+            match service::ensure_index_on_startup(&font_root, &db_path, on_progress)? {
                 FontIndexInspection::Ready(summary) => Ok(GuiEvent::IndexReady { summary }),
                 inspection => Ok(GuiEvent::IndexUnavailable { inspection }),
             }
         }
         GuiTask::InspectIndex { font_root, db_path } => {
-            match inspect_index_status(&font_root, &db_path)? {
+            match service::inspect_index_status(&font_root, &db_path)? {
                 FontIndexInspection::Ready(summary) => Ok(GuiEvent::IndexReady { summary }),
                 inspection => Ok(GuiEvent::IndexUnavailable { inspection }),
             }
         }
         GuiTask::UpdateIndex { font_root, db_path } => {
-            let summary = update_index(&font_root, &db_path, on_progress)?;
+            let summary = service::update_or_rebuild_index(&font_root, &db_path, on_progress)?;
             Ok(GuiEvent::IndexReady { summary })
         }
         GuiTask::SwitchFontRoot {
@@ -156,15 +148,29 @@ where
             avoid_system_fonts,
             mut current_session,
         } => {
-            let loaded = load_subtitles(
-                inputs,
+            let outcome = service::resolve_and_load_subtitles(
+                &inputs,
                 &font_root,
                 &db_path,
                 avoid_system_fonts,
                 &mut current_session,
             )?;
+            let mut view = SubtitleLoadView::from_resolve_report(
+                outcome.subtitle_count,
+                outcome.required_alias_count,
+                outcome.declared_but_unused_aliases,
+                outcome.system_aliases,
+                outcome.resolve_report,
+                &outcome.load_summary,
+            );
+            view.failed_subtitle_files = outcome
+                .failed_subtitle_files
+                .iter()
+                .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
+                .collect();
+
             Ok(GuiEvent::FontsLoaded {
-                view: loaded.view,
+                view,
                 session: current_session,
             })
         }
@@ -181,136 +187,6 @@ where
     }
 }
 
-fn ensure_index_on_startup<F>(
-    font_root: &Path,
-    db_path: &Path,
-    on_progress: F,
-) -> Result<FontIndexInspection>
-where
-    F: FnMut(IndexProgress),
-{
-    let font_root = canonicalize_font_root(font_root)?;
-
-    if let FontIndexInspection::OutdatedSchema { schema_version } =
-        inspect_index_status(&font_root, db_path)?
-    {
-        return Ok(FontIndexInspection::OutdatedSchema { schema_version });
-    }
-
-    let mut index = FontIndex::open(db_path)?;
-    index
-        .update_bound_root_with_progress(&font_root, on_progress)
-        .map(FontIndexInspection::Ready)
-}
-
-fn update_index<F>(font_root: &Path, db_path: &Path, on_progress: F) -> Result<ScanSummary>
-where
-    F: FnMut(IndexProgress),
-{
-    let mut index = FontIndex::open(db_path)?;
-    let font_root = canonicalize_font_root(font_root)?;
-
-    match index.active_font_root()? {
-        Some(active_root) if paths_equal(&active_root, &font_root) => {
-            index.update_bound_root_with_progress(&font_root, on_progress)
-        }
-        _ => index.rebuild_root_with_progress(&font_root, on_progress),
-    }
-}
-
-struct SubtitleLoadResult {
-    view: SubtitleLoadView,
-}
-
-fn load_subtitles(
-    inputs: Vec<PathBuf>,
-    font_root: &Path,
-    db_path: &Path,
-    avoid_system_fonts: bool,
-    session: &mut FontSession,
-) -> Result<SubtitleLoadResult> {
-    ensure_index_can_load(font_root, db_path)?;
-
-    let prepared =
-        discover::prepare_subtitle_inputs(&inputs).context("failed to prepare subtitle inputs")?;
-    let subtitles = &prepared.paths;
-    if subtitles.is_empty() {
-        bail!("no supported subtitle files (.ass, .ssa) were found");
-    }
-
-    let font_report = subtitle::analyze_subtitle_font_report(subtitles)?;
-    let required_alias_count = font_report.required_fonts.len();
-    let declared_but_unused_aliases = font_report
-        .declared_but_unused_fonts
-        .iter()
-        .cloned()
-        .collect();
-    let mut system_aliases = Vec::new();
-    let mut local_aliases = Vec::new();
-
-    if avoid_system_fonts {
-        let system_font_aliases = system_fonts::cached_system_font_aliases();
-        for alias in &font_report.required_fonts {
-            if system_font_aliases.contains(&normalize_font_name(alias)) {
-                system_aliases.push(alias.clone());
-            } else {
-                local_aliases.push(alias.clone());
-            }
-        }
-    } else {
-        local_aliases.extend(font_report.required_fonts.iter().cloned());
-    }
-
-    let index = FontIndex::open(db_path)?;
-    let resolve_report = index.resolve_required_fonts(&local_aliases)?;
-    let load_summary = session
-        .load_fonts(resolve_report.unique_font_paths.clone())
-        .context("failed to load resolved local fonts")?;
-
-    let mut view = SubtitleLoadView::from_resolve_report(
-        subtitles.len(),
-        required_alias_count,
-        declared_but_unused_aliases,
-        system_aliases,
-        resolve_report,
-        &load_summary,
-    );
-    view.failed_subtitle_files = font_report
-        .failed_files
-        .iter()
-        .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
-        .collect();
-
-    Ok(SubtitleLoadResult { view })
-}
-
-fn ensure_index_can_load(font_root: &Path, db_path: &Path) -> Result<()> {
-    match inspect_index_status(font_root, db_path)? {
-        FontIndexInspection::Ready(_) => Ok(()),
-        FontIndexInspection::RootMismatch {
-            indexed_root,
-            configured_root,
-        } => bail!(
-            "font index is bound to {}; build the index for {} before loading subtitles",
-            indexed_root.display(),
-            configured_root.display()
-        ),
-        FontIndexInspection::MissingMetadata => {
-            bail!("font index is missing; build the index before loading subtitles")
-        }
-        FontIndexInspection::OutdatedSchema { schema_version } => bail!(
-            "font index schema version {schema_version} is outdated; rebuild the index before loading subtitles"
-        ),
-    }
-}
-
-fn paths_equal(left: &Path, right: &Path) -> bool {
-    left == right
-        || left
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-}
-
 #[cfg(test)]
 mod tests {
     use std::{fs, path::PathBuf};
@@ -324,7 +200,7 @@ mod tests {
         let db_path = temp_dir.path().join("font_index.redb");
         fs::create_dir(&font_root)?;
 
-        let inspection = inspect_index_status(&font_root, &db_path)?;
+        let inspection = service::inspect_index_status(&font_root, &db_path)?;
 
         assert!(matches!(inspection, FontIndexInspection::MissingMetadata));
         assert!(!db_path.exists());
@@ -367,7 +243,7 @@ mod tests {
         let added_font = font_root.join("added.ttf");
         fs::copy(source_font, &added_font)?;
 
-        let inspection = ensure_index_on_startup(&font_root, &db_path, |_| {})?;
+        let inspection = service::ensure_index_on_startup(&font_root, &db_path, |_| {})?;
         let FontIndexInspection::Ready(summary) = inspection else {
             anyhow::bail!("expected a ready inspection, got {inspection:?}");
         };

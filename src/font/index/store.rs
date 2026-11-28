@@ -1,0 +1,859 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Component, Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use redb::{Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, TableError};
+
+use crate::{discover, font::analyze_font_file};
+
+use super::schema::{
+    FORWARD_INDEX_TABLE, FontFileIndexRecord, META_KEY, META_TABLE, MetaRecord,
+    REVERSE_INDEX_TABLE, SCHEMA_VERSION, build_empty_meta_record, build_meta_record,
+    build_reverse_index_records, collect_name_records, decode, encode, encode_reverse_paths,
+    index_record_matches_file,
+};
+
+pub struct FontIndex {
+    pub(super) db: Database,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanSummary {
+    pub root: PathBuf,
+    pub scanned_files: usize,
+    pub indexed_files: usize,
+    pub skipped_unchanged_files: usize,
+    pub failed_files: usize,
+    pub unavailable_files: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexProgress {
+    pub processed_files: usize,
+    pub total_files: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontIndexInspection {
+    Ready(ScanSummary),
+    MissingMetadata,
+    OutdatedSchema {
+        schema_version: u32,
+    },
+    RootMismatch {
+        indexed_root: PathBuf,
+        configured_root: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredFontPath {
+    path: PathBuf,
+    relative_path: String,
+}
+
+impl FontIndex {
+    pub fn open(db_path: &Path) -> Result<Self> {
+        let needs_create = match fs::metadata(db_path) {
+            Ok(metadata) => metadata.len() == 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to inspect redb font index {}", db_path.display())
+                });
+            }
+        };
+
+        let db = if needs_create {
+            let db = Database::create(db_path)
+                .with_context(|| format!("failed to open redb font index {}", db_path.display()))?;
+            initialize_store(&db)?;
+            db
+        } else {
+            Database::open(db_path)
+                .with_context(|| format!("failed to open redb font index {}", db_path.display()))?
+        };
+
+        Ok(Self { db })
+    }
+
+    pub fn scan_root(&mut self, root: &Path) -> Result<ScanSummary> {
+        self.scan_root_with_progress(root, |_| {})
+    }
+
+    pub fn scan_root_with_progress<F>(
+        &mut self,
+        root: &Path,
+        mut on_progress: F,
+    ) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
+        let root_path = canonicalize_font_root(root)?;
+        let mut summary = ScanSummary {
+            root: root_path.clone(),
+            ..ScanSummary::default()
+        };
+
+        let font_paths = discover_font_paths(&root_path, &mut summary)?;
+        let total_files = font_paths.len();
+        summary.scanned_files = total_files;
+        on_progress(IndexProgress {
+            processed_files: 0,
+            total_files,
+        });
+
+        let mut forward_records = BTreeMap::new();
+        for (idx, font_path) in font_paths.into_iter().enumerate() {
+            if let Some(record) = analyze_index_record(&font_path.path, &mut summary)? {
+                summary.indexed_files += 1;
+                forward_records.insert(font_path.relative_path, record);
+            }
+            on_progress(IndexProgress {
+                processed_files: idx + 1,
+                total_files,
+            });
+        }
+
+        let meta = build_meta_record(&root_path, unix_timestamp_now(), forward_records.iter());
+        self.write_rebuilt_index(&meta, &forward_records)?;
+        Ok(summary)
+    }
+
+    pub fn rebuild_root(&mut self, root: &Path) -> Result<ScanSummary> {
+        self.rebuild_root_with_progress(root, |_| {})
+    }
+
+    pub fn rebuild_root_with_progress<F>(
+        &mut self,
+        root: &Path,
+        on_progress: F,
+    ) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
+        let summary = self.scan_root_with_progress(root, on_progress)?;
+        self.set_active_font_root(&summary.root)?;
+        Ok(summary)
+    }
+
+    pub fn update_bound_root(&mut self, root: &Path) -> Result<ScanSummary> {
+        self.update_bound_root_with_progress(root, |_| {})
+    }
+
+    pub fn update_bound_root_with_progress<F>(
+        &mut self,
+        root: &Path,
+        mut on_progress: F,
+    ) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
+        let root_path = canonicalize_font_root(root)?;
+        let Some(meta) = self.read_meta_record()? else {
+            return self.rebuild_root_with_progress(&root_path, on_progress);
+        };
+
+        let root_text = path_to_db_text(&root_path);
+        if meta.schema_version != SCHEMA_VERSION || !paths_equal_text(&meta.root_path, &root_text) {
+            return self.rebuild_root_with_progress(&root_path, on_progress);
+        }
+
+        let mut records_changed = meta.root_path != root_text;
+        let mut summary = ScanSummary {
+            root: root_path.clone(),
+            ..ScanSummary::default()
+        };
+        let font_paths = discover_font_paths(&root_path, &mut summary)?;
+        let total_files = font_paths.len();
+        summary.scanned_files = total_files;
+        on_progress(IndexProgress {
+            processed_files: 0,
+            total_files,
+        });
+
+        let mut existing_records = self.read_forward_records()?;
+        let mut next_records = BTreeMap::new();
+
+        for (idx, font_path) in font_paths.into_iter().enumerate() {
+            match fs::metadata(&font_path.path) {
+                Err(error) => {
+                    summary.failed_files += 1;
+                    summary.warnings.push(format!(
+                        "failed to read metadata for {}: {error}",
+                        font_path.path.display()
+                    ));
+
+                    if let Some(existing) = existing_records.remove(&font_path.relative_path) {
+                        summary.indexed_files += 1;
+                        next_records.insert(font_path.relative_path, existing);
+                    }
+                }
+                Ok(metadata) => {
+                    let file_size = metadata.len();
+                    let modified_at = metadata
+                        .modified()
+                        .map(system_time_to_unix_timestamp_nanos)
+                        .unwrap_or(0);
+                    let extension = font_path
+                        .path
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+
+                    let existing = existing_records.remove(&font_path.relative_path);
+                    match existing {
+                        Some(existing)
+                            if index_record_matches_file(
+                                &existing,
+                                file_size,
+                                modified_at,
+                                &extension,
+                            ) =>
+                        {
+                            summary.skipped_unchanged_files += 1;
+                            summary.indexed_files += 1;
+                            next_records.insert(font_path.relative_path, existing);
+                        }
+                        existing => match analyze_index_record(&font_path.path, &mut summary)? {
+                            Some(record) => {
+                                records_changed = true;
+                                summary.indexed_files += 1;
+                                next_records.insert(font_path.relative_path, record);
+                            }
+                            None => {
+                                if let Some(existing) = existing {
+                                    summary.indexed_files += 1;
+                                    next_records.insert(font_path.relative_path, existing);
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+
+            on_progress(IndexProgress {
+                processed_files: idx + 1,
+                total_files,
+            });
+        }
+
+        summary.unavailable_files = existing_records.len();
+        if !existing_records.is_empty() || meta.total_font_files != next_records.len() as u64 {
+            records_changed = true;
+        }
+
+        if records_changed {
+            let meta = build_meta_record(&root_path, unix_timestamp_now(), next_records.iter());
+            self.write_rebuilt_index(&meta, &next_records)?;
+        }
+        Ok(summary)
+    }
+
+    pub fn clear_index_data(&mut self) -> Result<()> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .context("failed to start redb font index clear transaction")?;
+
+        write_txn
+            .delete_table(META_TABLE)
+            .context("failed to delete redb font index meta table")?;
+        write_txn
+            .delete_table(FORWARD_INDEX_TABLE)
+            .context("failed to delete redb font index forward table")?;
+        write_txn
+            .delete_table(REVERSE_INDEX_TABLE)
+            .context("failed to delete redb font index reverse table")?;
+
+        {
+            write_txn
+                .open_table(META_TABLE)
+                .context("failed to initialize redb font index meta table")?;
+            write_txn
+                .open_table(FORWARD_INDEX_TABLE)
+                .context("failed to initialize redb font index forward table")?;
+            write_txn
+                .open_table(REVERSE_INDEX_TABLE)
+                .context("failed to initialize redb font index reverse table")?;
+        }
+
+        write_txn
+            .commit()
+            .context("failed to commit redb font index clear transaction")
+    }
+
+    pub fn active_font_root(&self) -> Result<Option<PathBuf>> {
+        Ok(self
+            .read_meta_record()?
+            .map(|meta| PathBuf::from(meta.root_path)))
+    }
+
+    pub fn set_active_font_root(&self, root: &Path) -> Result<()> {
+        let root_path = canonicalize_font_root(root)?;
+        let root_text = path_to_db_text(&root_path);
+
+        if let Some(meta) = self.read_meta_record()? {
+            if paths_equal_text(&meta.root_path, &root_text) {
+                return Ok(());
+            }
+
+            bail!(
+                "cannot set active font root without rebuilding index: {}",
+                root_path.display()
+            );
+        }
+
+        let meta = build_empty_meta_record(&root_path);
+        self.write_meta_record(&meta)
+    }
+
+    pub fn summary_for_root(&self, root: &Path) -> Result<ScanSummary> {
+        let root_path = canonicalize_font_root(root)?;
+        let root_text = path_to_db_text(&root_path);
+        let Some(meta) = self.read_meta_record()? else {
+            return Ok(ScanSummary {
+                root: root_path,
+                ..ScanSummary::default()
+            });
+        };
+
+        if !paths_equal_text(&meta.root_path, &root_text) {
+            return Ok(ScanSummary {
+                root: root_path,
+                ..ScanSummary::default()
+            });
+        }
+
+        if meta.schema_version != SCHEMA_VERSION {
+            return Ok(ScanSummary {
+                root: root_path,
+                ..ScanSummary::default()
+            });
+        }
+
+        summary_from_meta_for_root(&meta, root_path)
+    }
+
+    pub(super) fn read_meta_record(&self) -> Result<Option<MetaRecord>> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .context("failed to start redb font index read transaction")?;
+        read_meta_record_from_txn(&read_txn)
+    }
+
+    fn write_meta_record(&self, meta: &MetaRecord) -> Result<()> {
+        let data = encode(meta)?;
+        let write_txn = self
+            .db
+            .begin_write()
+            .context("failed to start redb font index meta transaction")?;
+        {
+            let mut meta_table = write_txn
+                .open_table(META_TABLE)
+                .context("failed to open redb font index meta table")?;
+            meta_table
+                .insert(META_KEY, data.as_slice())
+                .context("failed to write redb font index metadata")?;
+        }
+        write_txn
+            .commit()
+            .context("failed to commit redb font index meta transaction")
+    }
+
+    pub(super) fn write_rebuilt_index(
+        &self,
+        meta: &MetaRecord,
+        forward_records: &BTreeMap<String, FontFileIndexRecord>,
+    ) -> Result<()> {
+        let write_txn = self
+            .db
+            .begin_write()
+            .context("failed to start redb font index write transaction")?;
+
+        write_txn
+            .delete_table(META_TABLE)
+            .context("failed to delete redb font index meta table")?;
+        write_txn
+            .delete_table(FORWARD_INDEX_TABLE)
+            .context("failed to delete redb font index forward table")?;
+        write_txn
+            .delete_table(REVERSE_INDEX_TABLE)
+            .context("failed to delete redb font index reverse table")?;
+
+        {
+            let mut forward_table = write_txn
+                .open_table(FORWARD_INDEX_TABLE)
+                .context("failed to open redb font index forward table")?;
+
+            for (relative_path, record) in forward_records {
+                let data = encode(record)?;
+                forward_table
+                    .insert(relative_path.as_str(), data.as_slice())
+                    .with_context(|| {
+                        format!("failed to write forward index record {relative_path}")
+                    })?;
+            }
+        }
+
+        {
+            let mut reverse_table = write_txn
+                .open_table(REVERSE_INDEX_TABLE)
+                .context("failed to open redb font index reverse table")?;
+
+            for (name_norm, paths) in build_reverse_index_records(forward_records) {
+                let encoded_paths = encode_reverse_paths(&paths);
+                reverse_table
+                    .insert(name_norm.as_str(), encoded_paths.as_str())
+                    .with_context(|| format!("failed to write reverse index name {name_norm}"))?;
+            }
+        }
+
+        {
+            let mut meta_table = write_txn
+                .open_table(META_TABLE)
+                .context("failed to open redb font index meta table")?;
+            let data = encode(meta)?;
+            meta_table
+                .insert(META_KEY, data.as_slice())
+                .context("failed to write redb font index metadata")?;
+        }
+
+        write_txn
+            .commit()
+            .context("failed to commit redb font index write transaction")
+    }
+
+    fn read_forward_records(&self) -> Result<BTreeMap<String, FontFileIndexRecord>> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .context("failed to start redb font index read transaction")?;
+        let forward_table = read_txn
+            .open_table(FORWARD_INDEX_TABLE)
+            .context("failed to open redb font index forward table")?;
+        let mut records = BTreeMap::new();
+
+        for entry in forward_table
+            .iter()
+            .context("failed to iterate redb font index forward table")?
+        {
+            let (key, value) = entry.context("failed to read redb font index forward row")?;
+            let relative_path = key.value().to_owned();
+            let record = decode::<FontFileIndexRecord>(value.value())
+                .with_context(|| format!("failed to decode font index record {relative_path}"))?;
+            records.insert(relative_path, record);
+        }
+
+        Ok(records)
+    }
+}
+
+pub fn inspect_existing_index(db_path: &Path, root: &Path) -> Result<FontIndexInspection> {
+    let metadata = match fs::metadata(db_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FontIndexInspection::MissingMetadata);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to inspect redb font index {}", db_path.display())
+            });
+        }
+    };
+
+    if metadata.len() == 0 {
+        return Ok(FontIndexInspection::MissingMetadata);
+    }
+
+    let root_path = canonicalize_font_root(root)?;
+
+    let db = ReadOnlyDatabase::open(db_path)
+        .with_context(|| format!("failed to open redb font index {}", db_path.display()))?;
+    let read_txn = db
+        .begin_read()
+        .context("failed to start redb font index read transaction")?;
+    let Some(meta) = read_meta_record_from_txn(&read_txn)? else {
+        return Ok(FontIndexInspection::MissingMetadata);
+    };
+
+    if !paths_equal_text(&meta.root_path, &path_to_db_text(&root_path)) {
+        return Ok(FontIndexInspection::RootMismatch {
+            indexed_root: PathBuf::from(meta.root_path),
+            configured_root: root_path,
+        });
+    }
+
+    if meta.schema_version != SCHEMA_VERSION {
+        return Ok(FontIndexInspection::OutdatedSchema {
+            schema_version: meta.schema_version,
+        });
+    }
+
+    Ok(FontIndexInspection::Ready(summary_from_meta_for_root(
+        &meta, root_path,
+    )?))
+}
+
+pub fn canonicalize_font_root(root: &Path) -> Result<PathBuf> {
+    if !root.is_dir() {
+        bail!("font root is not a directory: {}", root.display());
+    }
+
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    Ok(PathBuf::from(normalize_windows_verbatim_path(
+        &root.to_string_lossy(),
+    )))
+}
+
+pub(super) fn read_meta_record_from_txn(
+    read_txn: &redb::ReadTransaction,
+) -> Result<Option<MetaRecord>> {
+    let meta_table = match read_txn.open_table(META_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(error).context("failed to open redb font index meta table"),
+    };
+    meta_table
+        .get(META_KEY)
+        .context("failed to read redb font index metadata")?
+        .map(|value| decode(value.value()))
+        .transpose()
+}
+
+pub(super) fn read_current_meta_record(read_txn: &redb::ReadTransaction) -> Result<MetaRecord> {
+    let meta =
+        read_meta_record_from_txn(read_txn)?.context("redb font index metadata is missing")?;
+    if meta.schema_version != SCHEMA_VERSION {
+        bail!("redb font index schema is outdated; update the font index first");
+    }
+    Ok(meta)
+}
+
+fn initialize_store(db: &Database) -> Result<()> {
+    let write_txn = db
+        .begin_write()
+        .context("failed to start redb font index initialization transaction")?;
+    {
+        write_txn
+            .open_table(META_TABLE)
+            .context("failed to initialize redb font index meta table")?;
+        write_txn
+            .open_table(FORWARD_INDEX_TABLE)
+            .context("failed to initialize redb font index forward table")?;
+        write_txn
+            .open_table(REVERSE_INDEX_TABLE)
+            .context("failed to initialize redb font index reverse table")?;
+    }
+    write_txn
+        .commit()
+        .context("failed to commit redb font index initialization transaction")
+}
+
+fn summary_from_meta_for_root(meta: &MetaRecord, root_path: PathBuf) -> Result<ScanSummary> {
+    let total_font_files = usize::try_from(meta.total_font_files).unwrap_or(usize::MAX);
+    let mut summary = ScanSummary {
+        root: root_path.clone(),
+        indexed_files: total_font_files,
+        ..ScanSummary::default()
+    };
+    let font_paths = discover_font_paths(&root_path, &mut summary)?;
+    summary.scanned_files = font_paths.len();
+
+    if summary.indexed_files > summary.scanned_files {
+        summary.unavailable_files = summary.indexed_files - summary.scanned_files;
+    }
+
+    Ok(summary)
+}
+
+fn discover_font_paths(root: &Path, summary: &mut ScanSummary) -> Result<Vec<DiscoveredFontPath>> {
+    let (paths, warnings) = discover::discover_fonts_lossy(root, true);
+    summary.failed_files += warnings.len();
+    summary.warnings.extend(warnings);
+
+    let mut font_paths = Vec::with_capacity(paths.len());
+    for path in paths {
+        let relative_path = relative_path_text(root, &path)?;
+        font_paths.push(DiscoveredFontPath {
+            path,
+            relative_path,
+        });
+    }
+
+    font_paths.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    Ok(font_paths)
+}
+
+fn analyze_index_record(
+    path: &Path,
+    summary: &mut ScanSummary,
+) -> Result<Option<FontFileIndexRecord>> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            summary.failed_files += 1;
+            summary.warnings.push(format!(
+                "failed to read metadata for {}: {error}",
+                path.display()
+            ));
+            return Ok(None);
+        }
+    };
+
+    let file_size = metadata.len();
+    let modified_at = metadata
+        .modified()
+        .map(system_time_to_unix_timestamp_nanos)
+        .unwrap_or(0);
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let analysis = match analyze_font_file(path) {
+        Ok(analysis) => analysis,
+        Err(error) => {
+            summary.failed_files += 1;
+            summary
+                .warnings
+                .push(format!("failed to analyze {}: {error:#}", path.display()));
+            return Ok(None);
+        }
+    };
+
+    Ok(Some(FontFileIndexRecord {
+        file_size,
+        modified_at,
+        extension,
+        names: collect_name_records(&analysis),
+    }))
+}
+
+fn relative_path_text(root: &Path, path: &Path) -> Result<String> {
+    let relative = path.strip_prefix(root).with_context(|| {
+        format!(
+            "failed to make font path {} relative to {}",
+            path.display(),
+            root.display()
+        )
+    })?;
+    let mut parts = Vec::new();
+
+    for component in relative.components() {
+        match component {
+            Component::Normal(value) => parts.push(value.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => bail!("font path is not relative: {}", relative.display()),
+        }
+    }
+
+    if parts.is_empty() {
+        bail!(
+            "font path has no relative file name: {}",
+            relative.display()
+        );
+    }
+
+    Ok(parts.join("/"))
+}
+
+pub(super) fn relative_path_to_path_buf(relative_path: &str) -> PathBuf {
+    let mut path = PathBuf::new();
+    for part in relative_path.split('/') {
+        if !part.is_empty() {
+            path.push(part);
+        }
+    }
+    path
+}
+
+pub(super) fn path_to_db_text(path: &Path) -> String {
+    normalize_windows_verbatim_path(&path.to_string_lossy())
+}
+
+fn normalize_windows_verbatim_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        rest.to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn paths_equal_text(left: &str, right: &str) -> bool {
+    left == right || left.eq_ignore_ascii_case(right)
+}
+
+pub(super) fn unix_timestamp_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn system_time_to_unix_timestamp_nanos(value: SystemTime) -> i64 {
+    value
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    use super::*;
+    use crate::font::index::schema::FontNameRecord;
+
+    fn sample_name(value: &str) -> FontNameRecord {
+        FontNameRecord {
+            face_index: 0,
+            name_id: 1,
+            platform_id: 3,
+            encoding_id: 1,
+            language_id: 0x0409,
+            name: value.to_owned(),
+            name_norm: value.to_lowercase(),
+            weight_class: Some(400),
+            is_italic: false,
+        }
+    }
+
+    #[test]
+    fn update_keeps_existing_record_when_reanalysis_fails() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+        fs::write(font_root.join("broken.ttf"), b"not a font")?;
+
+        let mut index = FontIndex::open(&db_path)?;
+        let root_path = canonicalize_font_root(&font_root)?;
+        let mut records = BTreeMap::new();
+        records.insert(
+            "broken.ttf".to_owned(),
+            FontFileIndexRecord {
+                file_size: 1,
+                modified_at: 1,
+                extension: "ttf".to_owned(),
+                names: vec![sample_name("Broken Family")],
+            },
+        );
+        let meta = build_meta_record(&root_path, 0, records.iter());
+        index.write_rebuilt_index(&meta, &records)?;
+
+        let summary = index.update_bound_root(&font_root)?;
+
+        assert_eq!(summary.failed_files, 1);
+        assert_eq!(summary.indexed_files, 1);
+        let records = index.read_forward_records()?;
+        assert_eq!(
+            records
+                .get("broken.ttf")
+                .map(|record| record.names[0].name.as_str()),
+            Some("Broken Family")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn modified_timestamp_keeps_subsecond_precision() {
+        let first = UNIX_EPOCH + Duration::new(1, 100);
+        let second = UNIX_EPOCH + Duration::new(1, 200);
+
+        assert_ne!(
+            system_time_to_unix_timestamp_nanos(first),
+            system_time_to_unix_timestamp_nanos(second)
+        );
+    }
+
+    #[test]
+    fn update_bound_root_skips_rewrite_when_files_are_unchanged() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+        let font_path = font_root.join("unchanged.ttf");
+        fs::write(&font_path, b"dummy font bytes")?;
+        let metadata = fs::metadata(&font_path)?;
+        let modified_at = system_time_to_unix_timestamp_nanos(metadata.modified()?);
+
+        let root_path = canonicalize_font_root(&font_root)?;
+        let mut records = BTreeMap::new();
+        records.insert(
+            "unchanged.ttf".to_owned(),
+            FontFileIndexRecord {
+                file_size: metadata.len(),
+                modified_at,
+                extension: "ttf".to_owned(),
+                names: vec![sample_name("Unchanged Family")],
+            },
+        );
+        let meta = build_meta_record(&root_path, 42, records.iter());
+        let mut index = FontIndex::open(&db_path)?;
+        index.write_rebuilt_index(&meta, &records)?;
+
+        let summary = index.update_bound_root(&font_root)?;
+
+        assert_eq!(summary.scanned_files, 1);
+        assert_eq!(summary.skipped_unchanged_files, 1);
+        assert_eq!(summary.indexed_files, 1);
+        assert_eq!(summary.unavailable_files, 0);
+        assert_eq!(
+            index.read_meta_record()?.expect("meta exists").scanned_at,
+            42
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn update_bound_root_with_progress_reports_all_steps() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+        let mut records = BTreeMap::new();
+        for file_name in ["a.ttf", "b.ttf"] {
+            let font_path = font_root.join(file_name);
+            fs::write(&font_path, b"dummy")?;
+            let metadata = fs::metadata(&font_path)?;
+            records.insert(
+                file_name.to_owned(),
+                FontFileIndexRecord {
+                    file_size: metadata.len(),
+                    modified_at: system_time_to_unix_timestamp_nanos(metadata.modified()?),
+                    extension: "ttf".to_owned(),
+                    names: vec![sample_name("Test Family")],
+                },
+            );
+        }
+
+        let root_path = canonicalize_font_root(&font_root)?;
+        let meta = build_meta_record(&root_path, 42, records.iter());
+        let mut index = FontIndex::open(&db_path)?;
+        index.write_rebuilt_index(&meta, &records)?;
+
+        let mut events = Vec::new();
+        let summary = index.update_bound_root_with_progress(&font_root, |progress| {
+            events.push((progress.processed_files, progress.total_files));
+        })?;
+
+        assert_eq!(summary.skipped_unchanged_files, 2);
+        assert_eq!(events, vec![(0, 2), (1, 2), (2, 2)]);
+        Ok(())
+    }
+}

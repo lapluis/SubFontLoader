@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::font_loader::windows;
+use super::windows;
 
 #[derive(Debug, Clone)]
 pub struct LoadedFont {

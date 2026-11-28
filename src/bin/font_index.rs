@@ -112,13 +112,17 @@ fn query(command: QueryCommand) -> Result<()> {
 }
 
 fn resolve_subtitles(command: ResolveSubtitlesCommand) -> Result<()> {
-    let subtitles =
-        discover::discover_subtitle_paths([&command.subtitle_dir]).with_context(|| {
+    let prepared =
+        discover::prepare_subtitle_inputs([&command.subtitle_dir]).with_context(|| {
             format!(
                 "failed to discover subtitles in {}",
                 command.subtitle_dir.display()
             )
         })?;
+    for warning in &prepared.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    let subtitles = &prepared.paths;
 
     if subtitles.is_empty() {
         eprintln!(
@@ -128,7 +132,7 @@ fn resolve_subtitles(command: ResolveSubtitlesCommand) -> Result<()> {
         return Ok(());
     }
 
-    let report = subtitle::analyze_subtitle_font_report(&subtitles)?;
+    let report = subtitle::analyze_subtitle_font_report(subtitles)?;
     let index = FontIndex::open(&db_path(command.db))?;
     let resolved = index.resolve_required_fonts(&report.required_fonts)?;
 
@@ -169,6 +173,9 @@ fn db_path(value: Option<PathBuf>) -> PathBuf {
 }
 
 fn print_scan_summary(summary: &ScanSummary) {
+    for warning in &summary.warnings {
+        eprintln!("Warning: {warning}");
+    }
     println!("Indexed root: {}", summary.root.display());
     println!("Scanned files: {}", summary.scanned_files);
     println!("Indexed files: {}", summary.indexed_files);

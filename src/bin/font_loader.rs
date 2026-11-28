@@ -1,4 +1,4 @@
-use sub_font_loader::{discover, input, session};
+use sub_font_loader::{discover, font_loader::FontSession};
 
 use std::{
     io,
@@ -9,7 +9,6 @@ use std::{
 
 use anyhow::{Context, Result};
 use argh::FromArgs;
-use session::FontSession;
 
 /// temporarily load fonts from a directory or archive
 #[derive(Debug, FromArgs)]
@@ -39,7 +38,7 @@ fn main() -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let shutdown = Shutdown::install()?;
     let input = cli.input.unwrap_or_else(|| PathBuf::from("."));
-    let prepared = input::prepare_input(&input, cli.keep_extracted)
+    let prepared = discover::prepare_input(&input, cli.keep_extracted)
         .with_context(|| format!("failed to prepare input {}", input.display()))?;
 
     if cli.keep_extracted && input.is_file() {

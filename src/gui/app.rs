@@ -1,7 +1,6 @@
 use std::{
-    borrow::Cow,
     env,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -10,18 +9,20 @@ use std::{
 use anyhow::{Context, Result};
 use winsafe::{self as w, co, gui, prelude::*};
 
-use crate::{font::index::FontIndexInspection, session::FontSession};
+use crate::{discover, font::index::FontIndexInspection, font_loader::FontSession};
 
 use super::{
     commands,
     config::GuiConfig,
+    dialogs,
+    layout::{
+        self, WINDOW_SIZE, WORKSPACE_TOP_Y, button, check_box, edit_multiline_text, filter_button,
+        label, minimum_track_size, row_colors, set_window_visible, window_ex_style, window_style,
+    },
     state::{AppState, IndexStatus, LoadStatus},
     view_model::{ResultFilter, RowKind, collapse_single_line},
     worker::{self, GuiEvent, GuiTask},
 };
-
-const WINDOW_SIZE: (i32, i32) = (960, 680);
-const WORKSPACE_TOP_Y: i32 = 172;
 
 pub fn run() -> Result<()> {
     let exe_path = env::current_exe().context("failed to locate current executable")?;
@@ -334,7 +335,7 @@ impl MainWindow {
         let app = self.clone();
         let state_for_change = Arc::clone(&state);
         self.change_dir_btn.on().bn_clicked(move || {
-            if let Some(folder) = app.choose_folder("Choose Font Directory")? {
+            if let Some(folder) = dialogs::choose_folder(app.wnd.hwnd(), "Choose Font Directory")? {
                 app.change_font_root(Arc::clone(&state_for_change), folder)?;
             }
             Ok(())
@@ -358,7 +359,7 @@ impl MainWindow {
             if state_for_load.lock().unwrap().has_active_load() {
                 app.start_unload(Arc::clone(&state_for_load));
             } else {
-                let paths = app.choose_subtitle_files()?;
+                let paths = dialogs::choose_subtitle_files(app.wnd.hwnd())?;
                 if !paths.is_empty() {
                     app.start_load_inputs(Arc::clone(&state_for_load), paths);
                 }
@@ -370,7 +371,8 @@ impl MainWindow {
         let state_for_load_dir = Arc::clone(&state);
         self.load_dir_btn.on().bn_clicked(move || {
             if !state_for_load_dir.lock().unwrap().has_active_load()
-                && let Some(folder) = app.choose_folder("Choose Subtitle Directory")?
+                && let Some(folder) =
+                    dialogs::choose_folder(app.wnd.hwnd(), "Choose Subtitle Directory")?
             {
                 app.start_load_inputs(Arc::clone(&state_for_load_dir), vec![folder]);
             }
@@ -471,14 +473,17 @@ impl MainWindow {
                     .map(|row| row.item.clone())
             };
             if let Some(item_text) = item_text {
-                match app.copy_to_clipboard(&item_text) {
+                match dialogs::copy_to_clipboard(app.wnd.hwnd(), &item_text) {
                     Ok(()) => {
                         let mut state = state_for_dbl.lock().unwrap();
                         state.status_hint = Some(format!("Copied to clipboard: {item_text}"));
                         app.update_status_bar(&state);
                     }
                     Err(error) => {
-                        app.show_message(&format!("Failed to copy to clipboard: {error}"));
+                        dialogs::show_message(
+                            app.wnd.hwnd(),
+                            &format!("Failed to copy to clipboard: {error}"),
+                        );
                     }
                 }
             }
@@ -565,7 +570,7 @@ impl MainWindow {
         let client_rc = self.wnd.hwnd().GetClientRect()?;
         let sb_rc = self.status_bar.hwnd().GetWindowRect()?;
         let sb_height = (sb_rc.bottom - sb_rc.top).max(0);
-        let top = gui::dpi_y(WORKSPACE_TOP_Y);
+        let top = gui::dpi_y(layout::WORKSPACE_TOP_Y);
         let left = gui::dpi_x(16);
         let width = (client_rc.right - gui::dpi_x(32)).max(100);
         let height = (client_rc.bottom - top - sb_height - gui::dpi_y(8)).max(100);
@@ -595,7 +600,7 @@ impl MainWindow {
                 .canonicalize()
                 .unwrap_or_else(|_| state.font_root.clone());
 
-            if paths_equal(&old_root, &new_root) {
+            if discover::paths_equal(&old_root, &new_root) {
                 return Ok(());
             }
 
@@ -647,12 +652,15 @@ impl MainWindow {
         let task = {
             let mut state = state.lock().unwrap();
             if state.is_busy {
-                self.show_message("Another operation is already running.");
+                dialogs::show_message(self.wnd.hwnd(), "Another operation is already running.");
                 return;
             }
 
             if state.has_active_load() {
-                self.show_message("Unload the current fonts before loading another subtitle.");
+                dialogs::show_message(
+                    self.wnd.hwnd(),
+                    "Unload the current fonts before loading another subtitle.",
+                );
                 return;
             }
 
@@ -661,7 +669,7 @@ impl MainWindow {
                 state.load_status = LoadStatus::Failed(message.clone());
                 state.last_notice = Some((RowKind::Failed, message.clone()));
                 self.update_ui(&mut state);
-                self.show_message(&message);
+                dialogs::show_message(self.wnd.hwnd(), &message);
                 return;
             }
 
@@ -715,28 +723,19 @@ impl MainWindow {
             }
         };
 
-        match self.copy_to_clipboard(&report_text) {
+        match dialogs::copy_to_clipboard(self.wnd.hwnd(), &report_text) {
             Ok(()) => {
                 let mut state = state.lock().unwrap();
                 state.status_hint = Some("Copied report to clipboard".to_owned());
                 self.update_status_bar(&state);
             }
             Err(error) => {
-                self.show_message(&format!("Failed to copy report to clipboard: {error}"));
+                dialogs::show_message(
+                    self.wnd.hwnd(),
+                    &format!("Failed to copy report to clipboard: {error}"),
+                );
             }
         }
-    }
-
-    fn copy_to_clipboard(&self, text: &str) -> w::SysResult<()> {
-        let utf16: Vec<u8> = text
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let hclip = self.wnd.hwnd().OpenClipboard()?;
-        hclip.EmptyClipboard()?;
-        hclip.SetClipboardData(co::CF::UNICODETEXT, &utf16)?;
-        Ok(())
     }
 
     fn update_config_flag<F>(&self, state: &Arc<Mutex<AppState>>, update: F)
@@ -756,7 +755,10 @@ impl MainWindow {
         };
 
         if let Some(error) = save_error {
-            self.show_message(&format!("Failed to save config:\r\n{error}"));
+            dialogs::show_message(
+                self.wnd.hwnd(),
+                &format!("Failed to save config:\r\n{error}"),
+            );
         }
     }
 
@@ -942,7 +944,7 @@ impl MainWindow {
                     state.load_status = LoadStatus::Failed(error.clone());
                     state.last_notice = Some((RowKind::Failed, error.clone()));
                     state.font_session.get_or_insert_with(FontSession::new);
-                    self.show_message(&error);
+                    dialogs::show_message(self.wnd.hwnd(), &error);
                 }
             }
 
@@ -1111,243 +1113,6 @@ impl MainWindow {
         let text = edit_multiline_text(text);
         self.result_edit.set_text(&text)
     }
-
-    fn choose_subtitle_files(&self) -> w::AnyResult<Vec<PathBuf>> {
-        let dialog = create_open_dialog()?;
-        dialog.SetOptions(
-            dialog.GetOptions()?
-                | co::FOS::FORCEFILESYSTEM
-                | co::FOS::FILEMUSTEXIST
-                | co::FOS::PATHMUSTEXIST
-                | co::FOS::ALLOWMULTISELECT
-                | co::FOS::NOCHANGEDIR,
-        )?;
-        dialog.SetTitle("Choose Subtitle Files or Archives")?;
-        dialog.SetFileTypes(&[
-            ("Subtitles and archives", "*.ass;*.ssa;*.zip;*.7z;*.rar"),
-            ("Subtitle files", "*.ass;*.ssa"),
-            ("Archive files", "*.zip;*.7z;*.rar"),
-            ("All files", "*.*"),
-        ])?;
-        dialog.SetFileTypeIndex(1)?;
-
-        if !dialog.Show(self.wnd.hwnd())? {
-            return Ok(Vec::new());
-        }
-
-        let mut paths = Vec::new();
-        for item in dialog.GetResults()?.iter()? {
-            paths.push(PathBuf::from(item?.GetDisplayName(co::SIGDN::FILESYSPATH)?));
-        }
-        Ok(paths)
-    }
-
-    fn choose_folder(&self, title: &str) -> w::AnyResult<Option<PathBuf>> {
-        let dialog = create_open_dialog()?;
-        dialog.SetOptions(
-            dialog.GetOptions()?
-                | co::FOS::FORCEFILESYSTEM
-                | co::FOS::PICKFOLDERS
-                | co::FOS::PATHMUSTEXIST
-                | co::FOS::NOCHANGEDIR,
-        )?;
-        dialog.SetTitle(title)?;
-
-        if !dialog.Show(self.wnd.hwnd())? {
-            return Ok(None);
-        }
-
-        Ok(Some(PathBuf::from(
-            dialog.GetResult()?.GetDisplayName(co::SIGDN::FILESYSPATH)?,
-        )))
-    }
-
-    fn show_message(&self, message: &str) {
-        let _ = self.wnd.hwnd().MessageBox(
-            message,
-            commands::APP_TITLE,
-            co::MB::OK | co::MB::ICONINFORMATION,
-        );
-    }
-}
-
-fn row_colors(kind: RowKind, row_index: usize) -> (w::COLORREF, w::COLORREF) {
-    let zebra = if row_index.is_multiple_of(2) {
-        w::COLORREF::from_rgb(0xFF, 0xFF, 0xFF)
-    } else {
-        w::COLORREF::from_rgb(0xF8, 0xFA, 0xFC)
-    };
-
-    match kind {
-        RowKind::Loaded => (
-            w::COLORREF::from_rgb(0x0E, 0x60, 0x36),
-            w::COLORREF::from_rgb(0xF1, 0xFA, 0xF5),
-        ),
-        RowKind::Missing => (
-            w::COLORREF::from_rgb(0xB4, 0x23, 0x18),
-            w::COLORREF::from_rgb(0xFF, 0xF4, 0xF3),
-        ),
-        RowKind::Failed => (
-            w::COLORREF::from_rgb(0x9A, 0x34, 0x12),
-            w::COLORREF::from_rgb(0xFF, 0xF8, 0xEB),
-        ),
-        RowKind::SystemSkipped => (w::COLORREF::from_rgb(0x34, 0x40, 0x54), zebra),
-        RowKind::Unused => (w::COLORREF::from_rgb(0x66, 0x70, 0x85), zebra),
-        RowKind::Info => (w::COLORREF::from_rgb(0x1D, 0x29, 0x39), zebra),
-    }
-}
-
-fn set_window_visible(hwnd: &w::HWND, visible: bool) {
-    if hwnd.IsWindowVisible() != visible {
-        hwnd.ShowWindow(if visible { co::SW::SHOW } else { co::SW::HIDE });
-    }
-}
-
-fn window_style() -> co::WS {
-    co::WS::CAPTION
-        | co::WS::SYSMENU
-        | co::WS::CLIPCHILDREN
-        | co::WS::BORDER
-        | co::WS::VISIBLE
-        | co::WS::SIZEBOX
-        | co::WS::MINIMIZEBOX
-        | co::WS::MAXIMIZEBOX
-}
-
-fn window_ex_style() -> co::WS_EX {
-    co::WS_EX::LEFT | co::WS_EX::ACCEPTFILES
-}
-
-fn minimum_track_size() -> (i32, i32) {
-    let (width, height) = gui::dpi(WINDOW_SIZE.0, WINDOW_SIZE.1);
-    let client_rect = w::RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-
-    w::AdjustWindowRectEx(client_rect, window_style(), false, window_ex_style())
-        .map(|rect| (rect.right - rect.left, rect.bottom - rect.top))
-        .unwrap_or((width, height))
-}
-
-fn label(wnd: &gui::WindowMain, text: &'static str, x: i32, y: i32, width: i32) -> gui::Label {
-    gui::Label::new(
-        wnd,
-        gui::LabelOpts {
-            text,
-            position: gui::dpi(x, y),
-            size: gui::dpi(width, 20),
-            ..Default::default()
-        },
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn button(
-    wnd: &gui::WindowMain,
-    text: &'static str,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    resize_behavior: (gui::Horz, gui::Vert),
-    is_default: bool,
-) -> gui::Button {
-    gui::Button::new(
-        wnd,
-        gui::ButtonOpts {
-            text,
-            position: gui::dpi(x, y),
-            width: gui::dpi_x(width),
-            height: gui::dpi_y(height),
-            control_style: if is_default {
-                co::BS::DEFPUSHBUTTON
-            } else {
-                co::BS::PUSHBUTTON
-            },
-            resize_behavior,
-            ..Default::default()
-        },
-    )
-}
-
-fn filter_button(wnd: &gui::WindowMain, text: &'static str, x: i32, width: i32) -> gui::Button {
-    button(
-        wnd,
-        text,
-        x,
-        140,
-        width,
-        26,
-        (gui::Horz::None, gui::Vert::None),
-        false,
-    )
-}
-
-fn check_box(
-    wnd: &gui::WindowMain,
-    text: &'static str,
-    x: i32,
-    y: i32,
-    width: i32,
-    checked: bool,
-) -> gui::CheckBox {
-    gui::CheckBox::new(
-        wnd,
-        gui::CheckBoxOpts {
-            text,
-            position: gui::dpi(x, y),
-            size: gui::dpi(width, 22),
-            check_state: if checked {
-                co::BST::CHECKED
-            } else {
-                co::BST::UNCHECKED
-            },
-            ..Default::default()
-        },
-    )
-}
-
-fn edit_multiline_text(text: &str) -> Cow<'_, str> {
-    if !needs_edit_line_ending_normalization(text) {
-        return Cow::Borrowed(text);
-    }
-
-    let mut normalized = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                normalized.push_str("\r\n");
-                if matches!(chars.peek(), Some('\n')) {
-                    chars.next();
-                }
-            }
-            '\n' => normalized.push_str("\r\n"),
-            _ => normalized.push(ch),
-        }
-    }
-
-    Cow::Owned(normalized)
-}
-
-fn needs_edit_line_ending_normalization(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.iter().enumerate().any(|(index, byte)| match byte {
-        b'\n' => index == 0 || bytes[index - 1] != b'\r',
-        b'\r' => bytes.get(index + 1) != Some(&b'\n'),
-        _ => false,
-    })
-}
-
-fn create_open_dialog() -> w::AnyResult<w::IFileOpenDialog> {
-    Ok(w::CoCreateInstance::<w::IFileOpenDialog>(
-        &co::CLSID::FileOpenDialog,
-        None::<&w::IUnknown>,
-        co::CLSCTX::INPROC_SERVER,
-    )?)
 }
 
 fn make_startup_index_task(state: &Arc<Mutex<AppState>>) -> GuiTask {
@@ -1384,18 +1149,9 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn paths_equal(left: &Path, right: &Path) -> bool {
-    left == right
-        || left
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{WINDOW_SIZE, edit_multiline_text, minimum_track_size, panic_message};
-    use std::borrow::Cow;
-    use winsafe::gui;
+    use super::panic_message;
 
     #[test]
     fn panic_message_reads_common_payloads() {
@@ -1404,32 +1160,5 @@ mod tests {
 
         assert_eq!(panic_message(str_payload.as_ref()), "boom");
         assert_eq!(panic_message(string_payload.as_ref()), "message");
-    }
-
-    #[test]
-    fn minimum_track_size_covers_the_client_area() {
-        let (client_width, client_height) = gui::dpi(WINDOW_SIZE.0, WINDOW_SIZE.1);
-        let (min_width, min_height) = minimum_track_size();
-
-        assert!(min_width > client_width);
-        assert!(min_height > client_height);
-    }
-
-    #[test]
-    fn edit_multiline_text_converts_lf_to_crlf() {
-        assert_eq!(edit_multiline_text("one\ntwo").as_ref(), "one\r\ntwo");
-    }
-
-    #[test]
-    fn edit_multiline_text_preserves_existing_crlf() {
-        assert!(matches!(
-            edit_multiline_text("one\r\ntwo"),
-            Cow::Borrowed("one\r\ntwo")
-        ));
-    }
-
-    #[test]
-    fn edit_multiline_text_converts_bare_cr_to_crlf() {
-        assert_eq!(edit_multiline_text("one\rtwo").as_ref(), "one\r\ntwo");
     }
 }

@@ -19,13 +19,13 @@ struct Cli {
 fn main() -> Result<()> {
     let cli: Cli = argh::from_env();
     let input = cli.input.unwrap_or_else(|| PathBuf::from("."));
-    let subtitles = if cli.no_recursive && input.is_dir() {
-        discover_top_level_subtitles(&input)
-            .with_context(|| format!("failed to discover subtitle files in {}", input.display()))?
-    } else {
-        discover::discover_subtitle_paths([&input])
-            .with_context(|| format!("failed to discover subtitle files in {}", input.display()))?
-    };
+    let prepared =
+        discover::prepare_subtitle_inputs_with_options([&input], !cli.no_recursive, false)
+            .with_context(|| format!("failed to discover subtitle files in {}", input.display()))?;
+    for warning in &prepared.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    let subtitles = prepared.paths;
 
     if subtitles.is_empty() {
         eprintln!(
@@ -70,24 +70,6 @@ fn main() -> Result<()> {
     }
 
     Ok(())
-}
-
-fn discover_top_level_subtitles(root: &PathBuf) -> Result<Vec<PathBuf>> {
-    let mut subtitles = Vec::new();
-
-    for entry in
-        std::fs::read_dir(root).with_context(|| format!("failed to scan {}", root.display()))?
-    {
-        let entry = entry.with_context(|| format!("failed to scan {}", root.display()))?;
-        let path = entry.path();
-
-        if path.is_file() && discover::is_supported_subtitle(&path) {
-            subtitles.push(path);
-        }
-    }
-
-    subtitles.sort();
-    Ok(subtitles)
 }
 
 fn print_set(title: &str, values: &BTreeSet<String>) {

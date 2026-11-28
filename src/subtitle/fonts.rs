@@ -39,7 +39,7 @@ pub fn analyze_ass_text(text: &str) -> SubtitleFontUsage {
     let mut style_fonts = BTreeMap::new();
 
     for style in document.styles {
-        let Some(font_name) = normalize_font_name(&style.font_name) else {
+        let Some(font_name) = clean_ass_font_name(&style.font_name) else {
             continue;
         };
 
@@ -147,7 +147,7 @@ fn parse_override_block(
 
         if starts_with_ci(command, "fn") {
             let (font_name, consumed) = read_command_argument(&command[2..]);
-            if let Some(font_name) = normalize_font_name(font_name) {
+            if let Some(font_name) = clean_ass_font_name(font_name) {
                 insert_ci(&mut usage.inline_fonts, font_name.clone());
                 insert_ci(&mut usage.required_fonts, font_name);
             }
@@ -261,7 +261,7 @@ fn add_style_font(
     }
 }
 
-fn normalize_font_name(value: &str) -> Option<String> {
+fn clean_ass_font_name(value: &str) -> Option<String> {
     let mut value = value.trim();
 
     if let Some(stripped) = value.strip_prefix('@') {
