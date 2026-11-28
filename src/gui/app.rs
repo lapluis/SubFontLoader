@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -68,6 +69,11 @@ struct MainWindow {
     change_dir_btn: gui::Button,
     update_btn: gui::Button,
     load_btn: gui::Button,
+    load_dir_btn: gui::Button,
+    progress_bar: gui::ProgressBar,
+    auto_index_chk: gui::CheckBox,
+    auto_load_chk: gui::CheckBox,
+    avoid_sys_chk: gui::CheckBox,
     result_edit: gui::Edit,
     status_edit: gui::Edit,
 }
@@ -77,6 +83,15 @@ impl MainWindow {
         state: Arc<Mutex<AppState>>,
         startup_inputs: Vec<PathBuf>,
     ) -> w::AnyResult<i32> {
+        let (auto_index, auto_load, avoid_system) = {
+            let state = state.lock().unwrap();
+            (
+                state.config.auto_index_on_startup,
+                state.config.auto_load_startup_subtitles,
+                state.config.avoid_system_fonts,
+            )
+        };
+
         let wnd = gui::WindowMain::new(gui::WindowMainOpts {
             title: commands::APP_TITLE,
             size: gui::dpi(WINDOW_SIZE.0, WINDOW_SIZE.1),
@@ -88,23 +103,71 @@ impl MainWindow {
         let font_root_edit = gui::Edit::new(
             &wnd,
             gui::EditOpts {
-                position: gui::dpi(12, 12),
-                width: gui::dpi_x(560),
+                position: gui::dpi(12, 13),
+                width: gui::dpi_x(688),
                 height: gui::dpi_y(24),
                 control_style: co::ES::AUTOHSCROLL | co::ES::READONLY | co::ES::NOHIDESEL,
                 resize_behavior: (gui::Horz::Resize, gui::Vert::None),
                 ..Default::default()
             },
         );
-        let change_dir_btn = button(&wnd, commands::BTN_CHANGE_FONT_DIR, 585, 10, 160);
-        let update_btn = button(&wnd, commands::BTN_UPDATE_INDEX, 12, 44, 120);
-        let load_btn = button(&wnd, commands::BTN_LOAD_SUBTITLES, 144, 44, 120);
+        let change_dir_btn = button(
+            &wnd,
+            commands::BTN_CHANGE_FONT_DIR,
+            712,
+            12,
+            160,
+            (gui::Horz::Repos, gui::Vert::None),
+        );
+        let update_btn = button(
+            &wnd,
+            commands::BTN_UPDATE_INDEX,
+            12,
+            46,
+            120,
+            (gui::Horz::None, gui::Vert::None),
+        );
+        let load_btn = button(
+            &wnd,
+            commands::BTN_LOAD_SUBTITLE_FILES,
+            144,
+            46,
+            150,
+            (gui::Horz::None, gui::Vert::None),
+        );
+        let load_dir_btn = button(
+            &wnd,
+            commands::BTN_LOAD_SUBTITLE_DIR,
+            306,
+            46,
+            145,
+            (gui::Horz::None, gui::Vert::None),
+        );
+        let progress_bar = gui::ProgressBar::new(
+            &wnd,
+            gui::ProgressBarOpts {
+                position: gui::dpi(464, 48),
+                size: gui::dpi(408, 22),
+                resize_behavior: (gui::Horz::Resize, gui::Vert::None),
+                ..Default::default()
+            },
+        );
+        let auto_index_chk = check_box(&wnd, commands::CHK_AUTO_INDEX, 12, 80, 190, auto_index);
+        let auto_load_chk = check_box(&wnd, commands::CHK_AUTO_LOAD_SUBS, 214, 80, 220, auto_load);
+        let avoid_sys_chk = check_box(
+            &wnd,
+            commands::CHK_AVOID_SYSTEM_FONTS,
+            446,
+            80,
+            220,
+            avoid_system,
+        );
         let result_edit = gui::Edit::new(
             &wnd,
             gui::EditOpts {
-                position: gui::dpi(12, 82),
+                position: gui::dpi(12, 110),
                 width: gui::dpi_x(860),
-                height: gui::dpi_y(455),
+                height: gui::dpi_y(427),
                 control_style: co::ES::MULTILINE
                     | co::ES::AUTOVSCROLL
                     | co::ES::AUTOHSCROLL
@@ -147,6 +210,11 @@ impl MainWindow {
             change_dir_btn,
             update_btn,
             load_btn,
+            load_dir_btn,
+            progress_bar,
+            auto_index_chk,
+            auto_load_chk,
+            avoid_sys_chk,
             result_edit,
             status_edit,
         };
@@ -186,7 +254,7 @@ impl MainWindow {
         self.update_btn.on().bn_clicked(move || {
             app.start_index_task(
                 Arc::clone(&state_for_update),
-                IndexStatus::Updating,
+                IndexStatus::updating(),
                 make_update_task(&state_for_update),
                 None,
             );
@@ -198,9 +266,53 @@ impl MainWindow {
         self.load_btn.on().bn_clicked(move || {
             if state_for_load.lock().unwrap().has_active_load() {
                 app.start_unload(Arc::clone(&state_for_load));
-            } else if let Some(paths) = app.choose_subtitle_inputs()? {
-                app.start_load_inputs(Arc::clone(&state_for_load), paths);
+            } else {
+                let paths = app.choose_subtitle_files()?;
+                if !paths.is_empty() {
+                    app.start_load_inputs(Arc::clone(&state_for_load), paths);
+                }
             }
+            Ok(())
+        });
+
+        let app = self.clone();
+        let state_for_load_dir = Arc::clone(&state);
+        self.load_dir_btn.on().bn_clicked(move || {
+            if !state_for_load_dir.lock().unwrap().has_active_load()
+                && let Some(folder) = app.choose_folder("Choose Subtitle Directory")?
+            {
+                app.start_load_inputs(Arc::clone(&state_for_load_dir), vec![folder]);
+            }
+            Ok(())
+        });
+
+        let app = self.clone();
+        let state_for_auto_index = Arc::clone(&state);
+        self.auto_index_chk.on().bn_clicked(move || {
+            let checked = app.auto_index_chk.is_checked();
+            app.update_config_flag(&state_for_auto_index, |config| {
+                config.auto_index_on_startup = checked;
+            });
+            Ok(())
+        });
+
+        let app = self.clone();
+        let state_for_auto_load = Arc::clone(&state);
+        self.auto_load_chk.on().bn_clicked(move || {
+            let checked = app.auto_load_chk.is_checked();
+            app.update_config_flag(&state_for_auto_load, |config| {
+                config.auto_load_startup_subtitles = checked;
+            });
+            Ok(())
+        });
+
+        let app = self.clone();
+        let state_for_avoid_sys = Arc::clone(&state);
+        self.avoid_sys_chk.on().bn_clicked(move || {
+            let checked = app.avoid_sys_chk.is_checked();
+            app.update_config_flag(&state_for_avoid_sys, |config| {
+                config.avoid_system_fonts = checked;
+            });
             Ok(())
         });
 
@@ -241,7 +353,7 @@ impl MainWindow {
         if auto_index {
             self.start_index_task(
                 Arc::clone(&state),
-                IndexStatus::Building,
+                IndexStatus::building(),
                 make_startup_index_task(&state),
                 Some(startup_inputs),
             );
@@ -273,7 +385,7 @@ impl MainWindow {
             state.font_root = new_root.clone();
             state.config.font_root = new_root.to_string_lossy().into_owned();
             state.config.save(&state.config_path)?;
-            state.index_status = IndexStatus::Building;
+            state.index_status = IndexStatus::building();
             state.load_status = LoadStatus::Idle;
             state.is_busy = true;
             let _ = self.set_report_text("");
@@ -367,6 +479,27 @@ impl MainWindow {
         self.spawn_worker(state, task, None);
     }
 
+    fn update_config_flag<F>(&self, state: &Arc<Mutex<AppState>>, update: F)
+    where
+        F: FnOnce(&mut GuiConfig),
+    {
+        let save_error = {
+            let mut state = state.lock().unwrap();
+            let previous = state.config.clone();
+            update(&mut state.config);
+            let result = state.config.save(&state.config_path);
+            if result.is_err() {
+                state.config = previous;
+            }
+            self.update_ui(&state);
+            result.err().map(|error| format!("{error:#}"))
+        };
+
+        if let Some(error) = save_error {
+            self.show_message(&format!("Failed to save config:\r\n{error}"));
+        }
+    }
+
     fn spawn_worker(
         &self,
         state: Arc<Mutex<AppState>>,
@@ -375,16 +508,41 @@ impl MainWindow {
     ) {
         let dispatcher = self.wnd.clone();
         let app = self.clone();
+        let progress_dispatcher = self.wnd.clone();
+        let progress_app = self.clone();
+        let progress_state = Arc::clone(&state);
 
         thread::spawn(move || {
-            let event =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker::run_task(task)))
-                    .unwrap_or_else(|payload| {
-                        GuiEvent::Error(format!(
-                            "background task panicked: {}",
-                            panic_message(payload.as_ref())
-                        ))
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker::run_task_with_progress(task, |progress| {
+                    let is_boundary = progress.processed_files == 0
+                        || progress.processed_files == progress.total_files;
+                    if !is_boundary && last_emit.elapsed() < Duration::from_millis(50) {
+                        return;
+                    }
+                    last_emit = Instant::now();
+
+                    let app_for_ui = progress_app.clone();
+                    let state_for_ui = Arc::clone(&progress_state);
+                    progress_dispatcher.run_ui_thread(move || {
+                        let mut state = state_for_ui.lock().unwrap();
+                        if state.is_busy
+                            && let Some(next_status) = state.index_status.with_progress(progress)
+                        {
+                            state.index_status = next_status;
+                            app_for_ui.update_ui(&state);
+                        }
+                        Ok(())
                     });
+                })
+            }))
+            .unwrap_or_else(|payload| {
+                GuiEvent::Error(format!(
+                    "background task panicked: {}",
+                    panic_message(payload.as_ref())
+                ))
+            });
 
             dispatcher.run_ui_thread(move || {
                 app.apply_event(Arc::clone(&state), event, startup_inputs)?;
@@ -501,7 +659,7 @@ impl MainWindow {
                 GuiEvent::Error(error) => {
                     if matches!(
                         state.index_status,
-                        IndexStatus::Building | IndexStatus::Updating
+                        IndexStatus::Building { .. } | IndexStatus::Updating { .. }
                     ) {
                         state.index_status = IndexStatus::Failed(error.clone());
                     }
@@ -541,7 +699,7 @@ impl MainWindow {
         let load_button_text = if has_active_load {
             commands::BTN_UNLOAD_FONTS
         } else {
-            commands::BTN_LOAD_SUBTITLES
+            commands::BTN_LOAD_SUBTITLE_FILES
         };
         let _ = self.load_btn.hwnd().SetWindowText(load_button_text);
         self.wnd.hwnd().DragAcceptFiles(idle && !has_active_load);
@@ -550,28 +708,32 @@ impl MainWindow {
         self.load_btn
             .hwnd()
             .EnableWindow(idle && (has_active_load || state.index_status.is_ready()));
+        self.load_dir_btn
+            .hwnd()
+            .EnableWindow(idle && !has_active_load && state.index_status.is_ready());
+
+        self.auto_index_chk
+            .set_check(state.config.auto_index_on_startup);
+        self.auto_load_chk
+            .set_check(state.config.auto_load_startup_subtitles);
+        self.avoid_sys_chk
+            .set_check(state.config.avoid_system_fonts);
+        self.auto_index_chk.hwnd().EnableWindow(idle);
+        self.auto_load_chk.hwnd().EnableWindow(idle);
+        self.avoid_sys_chk.hwnd().EnableWindow(idle);
+
+        if let Some((done, total)) = state.index_status.progress_bar_pos() {
+            self.progress_bar.set_range(0, total);
+            self.progress_bar.set_position(done);
+        } else {
+            self.progress_bar.set_range(0, 100);
+            self.progress_bar.set_position(0);
+        }
     }
 
     fn set_report_text(&self, text: &str) -> w::SysResult<()> {
         let text = edit_multiline_text(text);
         self.result_edit.set_text(&text)
-    }
-
-    fn choose_subtitle_inputs(&self) -> w::AnyResult<Option<Vec<PathBuf>>> {
-        let answer = self.wnd.hwnd().MessageBox(
-            "Choose subtitle files?\r\nClick No to choose a subtitle directory.",
-            commands::APP_TITLE,
-            co::MB::YESNOCANCEL | co::MB::ICONQUESTION,
-        )?;
-
-        if answer == co::DLGID::YES {
-            self.choose_subtitle_files().map(Some)
-        } else if answer == co::DLGID::NO {
-            self.choose_folder("Choose Subtitle Directory")
-                .map(|value| value.map(|path| vec![path]))
-        } else {
-            Ok(None)
-        }
     }
 
     fn choose_subtitle_files(&self) -> w::AnyResult<Vec<PathBuf>> {
@@ -584,8 +746,13 @@ impl MainWindow {
                 | co::FOS::ALLOWMULTISELECT
                 | co::FOS::NOCHANGEDIR,
         )?;
-        dialog.SetTitle("Choose Subtitle Files")?;
-        dialog.SetFileTypes(&[("Subtitle files", "*.ass;*.ssa"), ("All files", "*.*")])?;
+        dialog.SetTitle("Choose Subtitle Files or Archives")?;
+        dialog.SetFileTypes(&[
+            ("Subtitles and archives", "*.ass;*.ssa;*.zip;*.7z;*.rar"),
+            ("Subtitle files", "*.ass;*.ssa"),
+            ("Archive files", "*.zip;*.7z;*.rar"),
+            ("All files", "*.*"),
+        ])?;
         dialog.SetFileTypeIndex(1)?;
 
         if !dialog.Show(self.wnd.hwnd())? {
@@ -659,7 +826,14 @@ fn minimum_track_size() -> (i32, i32) {
         .unwrap_or((width, height))
 }
 
-fn button(wnd: &gui::WindowMain, text: &'static str, x: i32, y: i32, width: i32) -> gui::Button {
+fn button(
+    wnd: &gui::WindowMain,
+    text: &'static str,
+    x: i32,
+    y: i32,
+    width: i32,
+    resize_behavior: (gui::Horz, gui::Vert),
+) -> gui::Button {
     gui::Button::new(
         wnd,
         gui::ButtonOpts {
@@ -667,7 +841,31 @@ fn button(wnd: &gui::WindowMain, text: &'static str, x: i32, y: i32, width: i32)
             position: gui::dpi(x, y),
             width: gui::dpi_x(width),
             height: gui::dpi_y(26),
-            resize_behavior: (gui::Horz::None, gui::Vert::None),
+            resize_behavior,
+            ..Default::default()
+        },
+    )
+}
+
+fn check_box(
+    wnd: &gui::WindowMain,
+    text: &'static str,
+    x: i32,
+    y: i32,
+    width: i32,
+    checked: bool,
+) -> gui::CheckBox {
+    gui::CheckBox::new(
+        wnd,
+        gui::CheckBoxOpts {
+            text,
+            position: gui::dpi(x, y),
+            size: gui::dpi(width, 22),
+            check_state: if checked {
+                co::BST::CHECKED
+            } else {
+                co::BST::UNCHECKED
+            },
             ..Default::default()
         },
     )

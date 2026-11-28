@@ -92,14 +92,22 @@ impl ExtractionBudget {
 }
 
 fn copy_entry<R: Read + ?Sized, W: Write + ?Sized>(
+    entry_name: &str,
     reader: &mut R,
     writer: &mut W,
     budget: &mut ExtractionBudget,
 ) -> Result<u64> {
-    let allowed = budget.remaining();
-    let written = io::copy(&mut reader.take(allowed.saturating_add(1)), writer)?;
+    let max_allowed = budget.remaining().min(budget.max_entry_bytes);
+    let written = io::copy(&mut reader.take(max_allowed.saturating_add(1)), writer)?;
 
-    if written > allowed {
+    if written > budget.max_entry_bytes {
+        bail!(
+            "archive entry {entry_name} exceeds the {}-byte size limit",
+            budget.max_entry_bytes
+        );
+    }
+
+    if written > budget.remaining() {
         bail!(
             "archive exceeds the {}-byte extracted size limit",
             budget.max_total_bytes
@@ -129,6 +137,10 @@ impl ArchiveExtraction {
         self.root = path.clone();
         path
     }
+}
+
+pub fn is_supported_archive(path: &Path) -> bool {
+    detect_archive_type(path).is_ok()
 }
 
 pub fn detect_archive_type(path: &Path) -> Result<ArchiveType> {
@@ -199,18 +211,25 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
 
         create_parent_dirs(&output_path)
             .with_context(|| format!("failed to prepare ZIP entry {}", output_path.display()))?;
-        let mut output = File::create(&output_path).with_context(|| {
-            format!(
-                "failed to create extracted ZIP file {}",
-                output_path.display()
-            )
-        })?;
-        copy_entry(&mut entry, &mut output, &mut budget).with_context(|| {
-            format!(
-                "failed to extract ZIP entry {entry_name} to {}",
-                output_path.display()
-            )
-        })?;
+        let extract_result = (|| -> Result<()> {
+            let mut output = File::create(&output_path).with_context(|| {
+                format!(
+                    "failed to create extracted ZIP file {}",
+                    output_path.display()
+                )
+            })?;
+            copy_entry(&entry_name, &mut entry, &mut output, &mut budget).with_context(|| {
+                format!(
+                    "failed to extract ZIP entry {entry_name} to {}",
+                    output_path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(error) = extract_result {
+            let _ = fs::remove_file(&output_path);
+            return Err(error);
+        }
     }
 
     Ok(())
@@ -236,35 +255,41 @@ pub fn extract_7z(archive: &Path, destination: &Path) -> Result<()> {
         }
 
         create_parent_dirs_io(&output_path)?;
-        let output = File::create(&output_path).map_err(|error| {
-            io_error_with_context(
-                error,
-                format!(
-                    "failed to create extracted 7z file {}",
-                    output_path.display()
-                ),
-            )
-        })?;
-        let mut output = BufWriter::new(output);
-        copy_entry(reader, &mut output, &mut budget).map_err(|error| {
-            io_error_with_context(
-                anyhow_to_io(error),
-                format!(
-                    "failed to extract 7z entry {} to {}",
-                    entry.name(),
-                    output_path.display()
-                ),
-            )
-        })?;
-        output.flush().map_err(|error| {
-            io_error_with_context(
-                error,
-                format!(
-                    "failed to finish extracted 7z file {}",
-                    output_path.display()
-                ),
-            )
-        })?;
+        let extract_result = (|| -> io::Result<()> {
+            let output = File::create(&output_path).map_err(|error| {
+                io_error_with_context(
+                    error,
+                    format!(
+                        "failed to create extracted 7z file {}",
+                        output_path.display()
+                    ),
+                )
+            })?;
+            let mut output = BufWriter::new(output);
+            copy_entry(entry.name(), reader, &mut output, &mut budget).map_err(|error| {
+                io_error_with_context(
+                    anyhow_to_io(error),
+                    format!(
+                        "failed to extract 7z entry {} to {}",
+                        entry.name(),
+                        output_path.display()
+                    ),
+                )
+            })?;
+            output.flush().map_err(|error| {
+                io_error_with_context(
+                    error,
+                    format!(
+                        "failed to finish extracted 7z file {}",
+                        output_path.display()
+                    ),
+                )
+            })
+        })();
+        if let Err(error) = extract_result {
+            let _ = fs::remove_file(&output_path);
+            return Err(error.into());
+        }
 
         Ok(true)
     })
@@ -285,7 +310,8 @@ pub fn extract_rar(archive: &Path, destination: &Path) -> Result<()> {
         let entry_name = entry.filename.clone();
         let is_directory = entry.is_directory();
         let unpacked_size = entry.unpacked_size;
-        budget.check_entry(&entry_name.to_string_lossy(), unpacked_size)?;
+        let entry_label = entry_name.to_string_lossy().into_owned();
+        budget.check_entry(&entry_label, unpacked_size)?;
         let output_path = safe_destination(destination, &entry_name)?;
 
         if is_directory {
@@ -310,7 +336,25 @@ pub fn extract_rar(archive: &Path, destination: &Path) -> Result<()> {
                 output_path.display()
             )
         })?;
-        budget.add_written(unpacked_size)?;
+        let actual_written = fs::metadata(&output_path)
+            .with_context(|| {
+                format!(
+                    "failed to inspect extracted RAR file {}",
+                    output_path.display()
+                )
+            })?
+            .len();
+        if actual_written > budget.max_entry_bytes {
+            let _ = fs::remove_file(&output_path);
+            bail!(
+                "archive entry {entry_label} exceeds the {}-byte size limit",
+                budget.max_entry_bytes
+            );
+        }
+        if let Err(error) = budget.add_written(actual_written) {
+            let _ = fs::remove_file(&output_path);
+            return Err(error);
+        }
     }
 
     Ok(())
@@ -444,5 +488,34 @@ mod tests {
         budget.add_written(10).unwrap();
         assert!(budget.check_entry("b.ttf", 10).is_err());
         assert!(budget.add_written(10).is_err());
+    }
+
+    #[test]
+    fn copy_entry_rejects_stream_exceeding_entry_limit_despite_remaining_total_budget() {
+        let mut budget = ExtractionBudget::with_limits(10, 5, 100);
+        let mut reader = io::Cursor::new(b"123456");
+        let mut writer = Vec::new();
+
+        let error = copy_entry("spoofed.ttf", &mut reader, &mut writer, &mut budget).unwrap_err();
+        assert!(error.to_string().contains("exceeds the 5-byte size limit"));
+    }
+
+    #[test]
+    fn extract_zip_round_trips_nested_files() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let zip_path = temp_dir.path().join("bundle.zip");
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("nested/sub.ass", options)?;
+            writer.write_all(b"[Script Info]\nTitle: Test\n")?;
+            writer.finish()?;
+        }
+
+        let extraction = extract_to_temp(&zip_path)?;
+        let extracted = fs::read_to_string(extraction.root().join("nested").join("sub.ass"))?;
+        assert!(extracted.contains("Title: Test"));
+        Ok(())
     }
 }

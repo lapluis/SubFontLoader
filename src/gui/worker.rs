@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use crate::{
     discover,
     font::index::{
-        FontIndex, FontIndexInspection, ScanSummary, canonicalize_font_root,
+        FontIndex, FontIndexInspection, IndexProgress, ScanSummary, canonicalize_font_root,
         inspect_existing_index, normalize_font_name,
     },
     session::FontSession,
@@ -77,7 +77,15 @@ pub enum GuiEvent {
     Error(String),
 }
 
+#[cfg(test)]
 pub fn run_task(task: GuiTask) -> GuiEvent {
+    run_task_with_progress(task, |_| {})
+}
+
+pub fn run_task_with_progress<F>(task: GuiTask, on_progress: F) -> GuiEvent
+where
+    F: FnMut(IndexProgress),
+{
     let is_index_task = matches!(
         task,
         GuiTask::EnsureIndexOnStartup { .. }
@@ -86,7 +94,7 @@ pub fn run_task(task: GuiTask) -> GuiEvent {
             | GuiTask::SwitchFontRoot { .. }
     );
 
-    match run_task_inner(task) {
+    match run_task_inner(task, on_progress) {
         Ok(event) => event,
         Err(error) if is_index_task => GuiEvent::IndexFailed {
             error: format!("{error:#}"),
@@ -99,10 +107,13 @@ pub fn inspect_index_status(font_root: &Path, db_path: &Path) -> Result<FontInde
     inspect_existing_index(db_path, font_root)
 }
 
-fn run_task_inner(task: GuiTask) -> Result<GuiEvent> {
+fn run_task_inner<F>(task: GuiTask, on_progress: F) -> Result<GuiEvent>
+where
+    F: FnMut(IndexProgress),
+{
     match task {
         GuiTask::EnsureIndexOnStartup { font_root, db_path } => {
-            match ensure_index_on_startup(&font_root, &db_path)? {
+            match ensure_index_on_startup(&font_root, &db_path, on_progress)? {
                 FontIndexInspection::Ready(summary) => Ok(GuiEvent::IndexReady { summary }),
                 inspection => Ok(GuiEvent::IndexUnavailable { inspection }),
             }
@@ -114,7 +125,7 @@ fn run_task_inner(task: GuiTask) -> Result<GuiEvent> {
             }
         }
         GuiTask::UpdateIndex { font_root, db_path } => {
-            let summary = update_index(&font_root, &db_path)?;
+            let summary = update_index(&font_root, &db_path, on_progress)?;
             Ok(GuiEvent::IndexReady { summary })
         }
         GuiTask::SwitchFontRoot {
@@ -130,7 +141,7 @@ fn run_task_inner(task: GuiTask) -> Result<GuiEvent> {
             let unloaded_count = loaded_before.saturating_sub(old_session.loaded_count());
 
             let mut index = FontIndex::open(&db_path)?;
-            let summary = index.rebuild_root(&font_root)?;
+            let summary = index.rebuild_root_with_progress(&font_root, on_progress)?;
             Ok(GuiEvent::FontRootSwitched {
                 summary,
                 session: old_session,
@@ -170,7 +181,14 @@ fn run_task_inner(task: GuiTask) -> Result<GuiEvent> {
     }
 }
 
-fn ensure_index_on_startup(font_root: &Path, db_path: &Path) -> Result<FontIndexInspection> {
+fn ensure_index_on_startup<F>(
+    font_root: &Path,
+    db_path: &Path,
+    on_progress: F,
+) -> Result<FontIndexInspection>
+where
+    F: FnMut(IndexProgress),
+{
     let font_root = canonicalize_font_root(font_root)?;
 
     if let FontIndexInspection::OutdatedSchema { schema_version } =
@@ -181,19 +199,22 @@ fn ensure_index_on_startup(font_root: &Path, db_path: &Path) -> Result<FontIndex
 
     let mut index = FontIndex::open(db_path)?;
     index
-        .update_bound_root(&font_root)
+        .update_bound_root_with_progress(&font_root, on_progress)
         .map(FontIndexInspection::Ready)
 }
 
-fn update_index(font_root: &Path, db_path: &Path) -> Result<ScanSummary> {
+fn update_index<F>(font_root: &Path, db_path: &Path, on_progress: F) -> Result<ScanSummary>
+where
+    F: FnMut(IndexProgress),
+{
     let mut index = FontIndex::open(db_path)?;
     let font_root = canonicalize_font_root(font_root)?;
 
     match index.active_font_root()? {
         Some(active_root) if paths_equal(&active_root, &font_root) => {
-            index.update_bound_root(&font_root)
+            index.update_bound_root_with_progress(&font_root, on_progress)
         }
-        _ => index.rebuild_root(&font_root),
+        _ => index.rebuild_root_with_progress(&font_root, on_progress),
     }
 }
 
@@ -210,13 +231,14 @@ fn load_subtitles(
 ) -> Result<SubtitleLoadResult> {
     ensure_index_can_load(font_root, db_path)?;
 
-    let subtitles =
-        discover::discover_subtitle_paths(&inputs).context("failed to discover subtitles")?;
+    let prepared =
+        discover::prepare_subtitle_inputs(&inputs).context("failed to prepare subtitle inputs")?;
+    let subtitles = &prepared.paths;
     if subtitles.is_empty() {
         bail!("no supported subtitle files (.ass, .ssa) were found");
     }
 
-    let font_report = subtitle::analyze_subtitle_font_report(&subtitles)?;
+    let font_report = subtitle::analyze_subtitle_font_report(subtitles)?;
     let required_alias_count = font_report.required_fonts.len();
     let declared_but_unused_aliases = font_report
         .declared_but_unused_fonts
@@ -345,7 +367,7 @@ mod tests {
         let added_font = font_root.join("added.ttf");
         fs::copy(source_font, &added_font)?;
 
-        let inspection = ensure_index_on_startup(&font_root, &db_path)?;
+        let inspection = ensure_index_on_startup(&font_root, &db_path, |_| {})?;
         let FontIndexInspection::Ready(summary) = inspection else {
             anyhow::bail!("expected a ready inspection, got {inspection:?}");
         };
@@ -362,6 +384,59 @@ mod tests {
             .expect("system font has a family name");
         let index = FontIndex::open(&db_path)?;
         assert!(!index.query_name(&family)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn load_subtitle_inputs_supports_zip_archives() -> Result<()> {
+        use std::io::Write;
+
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+
+        {
+            let mut index = FontIndex::open(&db_path)?;
+            index.rebuild_root(&font_root)?;
+        }
+
+        let zip_path = temp_dir.path().join("episode.zip");
+        {
+            let file = fs::File::create(&zip_path)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("episode.ass", options)?;
+            writer.write_all(
+                concat!(
+                    "[V4+ Styles]\n",
+                    "Format: Name, Fontname\n",
+                    "Style: Default,Unindexed Missing Font\n",
+                    "[Events]\n",
+                    "Format: Style, Text\n",
+                    "Dialogue: Default,hello\n",
+                )
+                .as_bytes(),
+            )?;
+            writer.finish()?;
+        }
+
+        let event = run_task(GuiTask::LoadSubtitleInputs {
+            inputs: vec![zip_path],
+            font_root,
+            db_path,
+            avoid_system_fonts: false,
+            current_session: FontSession::new(),
+        });
+
+        let GuiEvent::FontsLoaded { view, .. } = event else {
+            anyhow::bail!("expected FontsLoaded, got {event:?}");
+        };
+        assert_eq!(view.subtitle_count, 1);
+        assert_eq!(
+            view.missing_aliases,
+            vec!["Unindexed Missing Font".to_owned()]
+        );
         Ok(())
     }
 

@@ -38,12 +38,37 @@ pub fn is_supported_font(path: &Path) -> bool {
     )
 }
 
+pub struct PreparedSubtitleInputs {
+    pub paths: Vec<PathBuf>,
+    _extractions: Vec<crate::archive::ArchiveExtraction>,
+}
+
 pub fn discover_subtitle_paths<I, P>(inputs: I) -> Result<Vec<PathBuf>>
 where
     I: IntoIterator<Item = P>,
     P: AsRef<Path>,
 {
+    Ok(prepare_subtitle_inputs_inner(inputs, false)?.paths)
+}
+
+pub fn prepare_subtitle_inputs<I, P>(inputs: I) -> Result<PreparedSubtitleInputs>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    prepare_subtitle_inputs_inner(inputs, true)
+}
+
+fn prepare_subtitle_inputs_inner<I, P>(
+    inputs: I,
+    extract_archives: bool,
+) -> Result<PreparedSubtitleInputs>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
     let mut subtitles = BTreeSet::new();
+    let mut extractions = Vec::new();
 
     for input in inputs {
         let input = input.as_ref();
@@ -59,6 +84,12 @@ where
         if input.is_file() {
             if is_supported_subtitle(input) {
                 subtitles.insert(input.to_path_buf());
+            } else if extract_archives && crate::archive::is_supported_archive(input) {
+                let extraction = crate::archive::extract_to_temp(input).with_context(|| {
+                    format!("failed to extract subtitle archive {}", input.display())
+                })?;
+                discover_subtitles_in_dir(extraction.root(), &mut subtitles)?;
+                extractions.push(extraction);
             } else {
                 eprintln!(
                     "Warning: unsupported subtitle input ignored: {}",
@@ -78,7 +109,10 @@ where
         }
     }
 
-    Ok(subtitles.into_iter().collect())
+    Ok(PreparedSubtitleInputs {
+        paths: subtitles.into_iter().collect(),
+        _extractions: extractions,
+    })
 }
 
 pub fn is_supported_subtitle(path: &Path) -> bool {
@@ -99,4 +133,34 @@ fn discover_subtitles_in_dir(root: &Path, subtitles: &mut BTreeSet<PathBuf>) -> 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs::File, io::Write};
+
+    use super::*;
+
+    #[test]
+    fn prepare_subtitle_inputs_extracts_zip_archives() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let zip_path = temp_dir.path().join("subs.zip");
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("ep01/dialog.ass", options)?;
+            writer.write_all(b"[V4+ Styles]\nFormat: Name, Fontname\nStyle: Default,Arial\n")?;
+            writer.start_file("readme.txt", options)?;
+            writer.write_all(b"ignore me")?;
+            writer.finish()?;
+        }
+
+        let prepared = prepare_subtitle_inputs([&zip_path])?;
+        assert_eq!(prepared.paths.len(), 1);
+        assert!(prepared.paths[0].ends_with("dialog.ass"));
+        let content = std::fs::read_to_string(&prepared.paths[0])?;
+        assert!(content.contains("Style: Default,Arial"));
+        Ok(())
+    }
 }

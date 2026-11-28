@@ -19,11 +19,12 @@ Sub Font Loader is a Windows-only Rust toolkit for fonts used by ASS/SSA subtitl
 - Discover supported font files: `.ttf`, `.otf`, and `.ttc`
 - Discover supported subtitle files: `.ass` and `.ssa`
 - Extract font bundles from `.zip`, `.7z`, and `.rar` archives
-- Parse ASS/SSA styles and override tags such as `\fn` and `\r`
+- Parse ASS/SSA styles and override tags such as `\fn`, `\r`, and `\t(...)`
+- Detect subtitle text encodings across UTF-8/UTF-16 (with or without BOM), ASS `Encoding` charset hints (`Shift-JIS`, `Big5`, `EUC-KR`, `GB18030`), and CJK fallbacks
 - Analyze font family, full-name, and PostScript-name aliases
 - Store searchable font names in a redb index
 - Temporarily register fonts with Windows and unload them on exit
-- Use a native Windows GUI to index a font directory, resolve subtitle fonts, and temporarily load only the local fonts that are needed
+- Use a native Windows GUI to index a font directory (with live progress), resolve subtitle files/directories/archives, toggle settings in-window, and temporarily load only the local fonts that are needed
 - Export index data as name CSV or raw table dumps
 
 ## Requirements
@@ -212,11 +213,12 @@ The GUI stores `sub_font_loader.toml` and `font_index.redb` next to the GUI exec
 
 Behavior:
 
-- On startup it checks the index and applies incremental updates when `auto_index_on_startup` is enabled.
-- Subtitle inputs passed through argv are auto-loaded when `auto_load_startup_subtitles` is enabled.
+- On startup it checks the index and applies incremental updates when `auto_index_on_startup` is enabled (skipping database rewrites when no indexed file has changed).
+- Subtitle files, directories, or `.zip`/`.7z`/`.rar` subtitle archives passed through argv or drag-and-drop are supported; startup inputs are auto-loaded when `auto_load_startup_subtitles` is enabled.
+- Separate **Load Subtitle Files** (supports `.ass`, `.ssa`, `.zip`, `.7z`, `.rar`) and **Load Subtitle Dir** buttons, in-window configuration checkboxes, and a progress bar during indexing.
 - With `avoid_system_fonts`, aliases already provided by system-installed fonts are skipped.
 - Switching the font directory rebuilds the index for the new root; Update Index performs an incremental update for the current root.
-- The Load Subtitles button changes to Unload Fonts after a load completes, and additional loads or drag-and-drop inputs are ignored until the current load is unloaded.
+- The Load Subtitle Files button changes to Unload Fonts after a load completes, and additional loads or drag-and-drop inputs are ignored until the current load is unloaded.
 - The window enforces a minimum size so controls stay visible when resized.
 - Fonts that fail to unload stay in the session, and pressing Unload Fonts again retries them.
 

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    font::index::{FontIndexInspection, ScanSummary},
+    font::index::{FontIndexInspection, IndexProgress, ScanSummary},
     session::FontSession,
 };
 
@@ -63,17 +63,67 @@ pub enum IndexStatus {
         indexed_root: PathBuf,
         configured_root: PathBuf,
     },
-    Building,
+    Building {
+        processed_files: usize,
+        total_files: usize,
+    },
     Ready {
         font_root: PathBuf,
         scanned_files: usize,
         indexed_files: usize,
     },
-    Updating,
+    Updating {
+        processed_files: usize,
+        total_files: usize,
+    },
     Failed(String),
 }
 
 impl IndexStatus {
+    pub fn building() -> Self {
+        Self::Building {
+            processed_files: 0,
+            total_files: 0,
+        }
+    }
+
+    pub fn updating() -> Self {
+        Self::Updating {
+            processed_files: 0,
+            total_files: 0,
+        }
+    }
+
+    pub fn with_progress(&self, progress: IndexProgress) -> Option<Self> {
+        match self {
+            Self::Building { .. } => Some(Self::Building {
+                processed_files: progress.processed_files,
+                total_files: progress.total_files,
+            }),
+            Self::Updating { .. } => Some(Self::Updating {
+                processed_files: progress.processed_files,
+                total_files: progress.total_files,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn progress_bar_pos(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Building {
+                processed_files,
+                total_files,
+            }
+            | Self::Updating {
+                processed_files,
+                total_files,
+            } if *total_files > 0 => Some((
+                (*processed_files).min(u32::MAX as usize) as u32,
+                (*total_files).min(u32::MAX as usize) as u32,
+            )),
+            _ => None,
+        }
+    }
     pub fn from_summary(summary: &ScanSummary) -> Self {
         Self::Ready {
             font_root: summary.root.clone(),
@@ -148,7 +198,16 @@ impl IndexStatus {
                 indexed_root.display(),
                 configured_root.display()
             ),
-            Self::Building => "Index status: rebuilding".to_owned(),
+            Self::Building {
+                processed_files,
+                total_files,
+            } => {
+                if *total_files > 0 {
+                    format!("Index status: rebuilding ({processed_files}/{total_files})")
+                } else {
+                    "Index status: rebuilding".to_owned()
+                }
+            }
             Self::Ready {
                 font_root,
                 scanned_files,
@@ -159,7 +218,16 @@ impl IndexStatus {
                 indexed_files,
                 font_root.display()
             ),
-            Self::Updating => "Index status: updating".to_owned(),
+            Self::Updating {
+                processed_files,
+                total_files,
+            } => {
+                if *total_files > 0 {
+                    format!("Index status: updating ({processed_files}/{total_files})")
+                } else {
+                    "Index status: updating".to_owned()
+                }
+            }
             Self::Failed(error) => format!("Index failed: {error}"),
         }
     }

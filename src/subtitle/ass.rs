@@ -177,3 +177,84 @@ fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_v4_plus_and_v4_styles_with_custom_format_order() {
+        let doc = parse_ass(concat!(
+            "[V4 Styles]\n",
+            "Format: Fontname, Name, Fontsize\n",
+            "Style: SimHei, Heading, 24\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default, Arial\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Text\n",
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Heading,Hello\n",
+        ));
+
+        assert_eq!(
+            doc.styles,
+            vec![
+                AssStyle {
+                    name: "Heading".to_owned(),
+                    font_name: "SimHei".to_owned(),
+                },
+                AssStyle {
+                    name: "Default".to_owned(),
+                    font_name: "Arial".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(doc.dialogues.len(), 1);
+        assert_eq!(doc.dialogues[0].style, "Heading");
+        assert_eq!(doc.dialogues[0].text, "Hello");
+    }
+
+    #[test]
+    fn dialogue_text_preserves_embedded_commas() {
+        let doc = parse_ass(concat!(
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Default,one, two, three\n",
+        ));
+
+        assert_eq!(doc.dialogues.len(), 1);
+        assert_eq!(doc.dialogues[0].text, "one, two, three");
+    }
+
+    #[test]
+    fn ignores_comments_unknown_sections_and_lines_before_format() {
+        let doc = parse_ass(concat!(
+            "[Script Info]\n",
+            "Style: Ignored, Arial\n",
+            "[v4+ styles]\n",
+            "style: BeforeFormat, Arial\n",
+            "format: Name, Fontname\n",
+            "; Comment line\n",
+            "STYLE: Default, Noto Sans\n",
+            "[events]\n",
+            "dialogue: Default, before format\n",
+            "FORMAT: Style, Text\n",
+            "DIALOGUE: Default, kept\n",
+        ));
+
+        assert_eq!(
+            doc.styles,
+            vec![AssStyle {
+                name: "Default".to_owned(),
+                font_name: "Noto Sans".to_owned(),
+            }]
+        );
+        assert_eq!(
+            doc.dialogues,
+            vec![AssDialogue {
+                style: "Default".to_owned(),
+                text: " kept".to_owned(),
+            }]
+        );
+    }
+}

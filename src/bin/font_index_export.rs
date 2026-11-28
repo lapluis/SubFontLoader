@@ -5,7 +5,7 @@ use argh::FromArgs;
 use redb::{Database, ReadableDatabase, ReadableTable};
 use sub_font_loader::font::index::{
     FORWARD_INDEX_TABLE, FontFileIndexRecord, META_KEY, META_TABLE, MetaRecord,
-    REVERSE_INDEX_TABLE, SCHEMA_VERSION, decode,
+    REVERSE_INDEX_TABLE, SCHEMA_VERSION, decode, decode_reverse_paths,
 };
 
 /// export the three redb font index tables beside the database
@@ -150,14 +150,9 @@ fn export_reverse_index_csv<W: Write>(
         let (key, value) = entry.context("failed to read redb font index reverse row")?;
         let name_norm = key.value();
 
-        for relative_path in value
-            .value()
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-        {
+        for relative_path in decode_reverse_paths(value.value()) {
             csv_writer
-                .write_record([name_norm, relative_path])
+                .write_record([name_norm, relative_path.as_str()])
                 .context("failed to write reverse index CSV row")?;
             row_count += 1;
         }
@@ -185,4 +180,93 @@ fn read_current_meta_record(read_txn: &redb::ReadTransaction) -> Result<MetaReco
     }
 
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use redb::Database;
+    use sub_font_loader::font::index::FontNameRecord;
+
+    fn write_sample_db(db_path: &std::path::Path) -> Result<()> {
+        let db = Database::create(db_path)?;
+        let write_txn = db.begin_write()?;
+
+        let meta = MetaRecord {
+            schema_version: SCHEMA_VERSION,
+            root_path: "D:\\Fonts".to_owned(),
+            scanned_at: 123,
+            total_font_files: 1,
+            ttf_count: 1,
+            otf_count: 0,
+            ttc_count: 0,
+            total_names: 1,
+            family_name_count: 1,
+            subfamily_name_count: 0,
+            full_name_count: 0,
+            postscript_name_count: 0,
+        };
+        let meta_bytes = bincode::serde::encode_to_vec(&meta, bincode::config::standard())?;
+        {
+            let mut table = write_txn.open_table(META_TABLE)?;
+            table.insert(META_KEY, meta_bytes.as_slice())?;
+        }
+
+        let record = FontFileIndexRecord {
+            file_size: 100,
+            modified_at: 200,
+            extension: "ttf".to_owned(),
+            names: vec![FontNameRecord {
+                face_index: 0,
+                name_id: 1,
+                platform_id: 3,
+                encoding_id: 1,
+                language_id: 0x0409,
+                name: "Spaced Family".to_owned(),
+                name_norm: "spaced family".to_owned(),
+                weight_class: Some(400),
+                is_italic: false,
+            }],
+        };
+        let record_bytes = bincode::serde::encode_to_vec(&record, bincode::config::standard())?;
+        {
+            let mut table = write_txn.open_table(FORWARD_INDEX_TABLE)?;
+            table.insert(" Spaced Font.ttf ", record_bytes.as_slice())?;
+        }
+        {
+            let mut table = write_txn.open_table(REVERSE_INDEX_TABLE)?;
+            table.insert("spaced family", " Spaced Font.ttf ")?;
+        }
+
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn export_preserves_surrounding_spaces_in_reverse_index_csv() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let db_path = temp_dir.path().join("font_index.redb");
+        write_sample_db(&db_path)?;
+
+        let db = Database::open(&db_path)?;
+        let read_txn = db.begin_read()?;
+        let meta = read_current_meta_record(&read_txn)?;
+
+        let mut meta_buf = Vec::new();
+        export_meta_json(&mut meta_buf, &meta)?;
+        let meta_json = String::from_utf8(meta_buf)?;
+        assert!(meta_json.contains("\"total_font_files\": 1"));
+
+        let mut forward_buf = Vec::new();
+        let forward_rows = export_forward_index_csv(&read_txn, &mut forward_buf)?;
+        assert_eq!(forward_rows, 1);
+        assert!(String::from_utf8(forward_buf)?.contains(" Spaced Font.ttf "));
+
+        let mut reverse_buf = Vec::new();
+        let reverse_rows = export_reverse_index_csv(&read_txn, &mut reverse_buf)?;
+        assert_eq!(reverse_rows, 1);
+        let reverse_csv = String::from_utf8(reverse_buf)?;
+        assert!(reverse_csv.contains("spaced family, Spaced Font.ttf "));
+        Ok(())
+    }
 }

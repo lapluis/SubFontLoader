@@ -97,6 +97,12 @@ pub struct ScanSummary {
     pub unavailable_files: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexProgress {
+    pub processed_files: usize,
+    pub total_files: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FontIndexInspection {
     Ready(ScanSummary),
@@ -173,6 +179,17 @@ impl FontIndex {
     }
 
     pub fn scan_root(&mut self, root: &Path) -> Result<ScanSummary> {
+        self.scan_root_with_progress(root, |_| {})
+    }
+
+    pub fn scan_root_with_progress<F>(
+        &mut self,
+        root: &Path,
+        mut on_progress: F,
+    ) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
         let root_path = canonicalize_font_root(root)?;
         let mut summary = ScanSummary {
             root: root_path.clone(),
@@ -180,14 +197,23 @@ impl FontIndex {
         };
 
         let font_paths = discover_font_paths(&root_path, &mut summary)?;
-        summary.scanned_files = font_paths.len();
+        let total_files = font_paths.len();
+        summary.scanned_files = total_files;
+        on_progress(IndexProgress {
+            processed_files: 0,
+            total_files,
+        });
 
         let mut forward_records = BTreeMap::new();
-        for font_path in font_paths {
+        for (idx, font_path) in font_paths.into_iter().enumerate() {
             if let Some(record) = analyze_index_record(&font_path.path, &mut summary)? {
                 summary.indexed_files += 1;
                 forward_records.insert(font_path.relative_path, record);
             }
+            on_progress(IndexProgress {
+                processed_files: idx + 1,
+                total_files,
+            });
         }
 
         let meta = build_meta_record(&root_path, unix_timestamp_now(), forward_records.iter());
@@ -196,36 +222,62 @@ impl FontIndex {
     }
 
     pub fn rebuild_root(&mut self, root: &Path) -> Result<ScanSummary> {
-        let summary = self.scan_root(root)?;
+        self.rebuild_root_with_progress(root, |_| {})
+    }
+
+    pub fn rebuild_root_with_progress<F>(
+        &mut self,
+        root: &Path,
+        on_progress: F,
+    ) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
+        let summary = self.scan_root_with_progress(root, on_progress)?;
         self.set_active_font_root(&summary.root)?;
         Ok(summary)
     }
 
     pub fn update_bound_root(&mut self, root: &Path) -> Result<ScanSummary> {
+        self.update_bound_root_with_progress(root, |_| {})
+    }
+
+    pub fn update_bound_root_with_progress<F>(
+        &mut self,
+        root: &Path,
+        mut on_progress: F,
+    ) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
         let root_path = canonicalize_font_root(root)?;
         let Some(meta) = self.read_meta_record()? else {
-            return self.rebuild_root(&root_path);
+            return self.rebuild_root_with_progress(&root_path, on_progress);
         };
 
-        if meta.schema_version != SCHEMA_VERSION
-            || !paths_equal_text(&meta.root_path, &path_to_db_text(&root_path))
-        {
-            return self.rebuild_root(&root_path);
+        let root_text = path_to_db_text(&root_path);
+        if meta.schema_version != SCHEMA_VERSION || !paths_equal_text(&meta.root_path, &root_text) {
+            return self.rebuild_root_with_progress(&root_path, on_progress);
         }
 
+        let mut records_changed = meta.root_path != root_text;
         let mut summary = ScanSummary {
             root: root_path.clone(),
             ..ScanSummary::default()
         };
         let font_paths = discover_font_paths(&root_path, &mut summary)?;
-        summary.scanned_files = font_paths.len();
+        let total_files = font_paths.len();
+        summary.scanned_files = total_files;
+        on_progress(IndexProgress {
+            processed_files: 0,
+            total_files,
+        });
 
         let mut existing_records = self.read_forward_records()?;
         let mut next_records = BTreeMap::new();
 
-        for font_path in font_paths {
-            let metadata = match fs::metadata(&font_path.path) {
-                Ok(metadata) => metadata,
+        for (idx, font_path) in font_paths.into_iter().enumerate() {
+            match fs::metadata(&font_path.path) {
                 Err(error) => {
                     summary.failed_files += 1;
                     eprintln!(
@@ -237,53 +289,66 @@ impl FontIndex {
                         summary.indexed_files += 1;
                         next_records.insert(font_path.relative_path, existing);
                     }
-                    continue;
                 }
-            };
+                Ok(metadata) => {
+                    let file_size = metadata.len();
+                    let modified_at = metadata
+                        .modified()
+                        .map(system_time_to_unix_timestamp_nanos)
+                        .unwrap_or(0);
+                    let extension = font_path
+                        .path
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
 
-            let file_size = metadata.len();
-            let modified_at = metadata
-                .modified()
-                .map(system_time_to_unix_timestamp_nanos)
-                .unwrap_or(0);
-            let extension = font_path
-                .path
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-
-            let existing = existing_records.remove(&font_path.relative_path);
-            let existing = match existing {
-                Some(existing)
-                    if index_record_matches_file(&existing, file_size, modified_at, &extension) =>
-                {
-                    summary.skipped_unchanged_files += 1;
-                    summary.indexed_files += 1;
-                    next_records.insert(font_path.relative_path, existing);
-                    continue;
-                }
-                existing => existing,
-            };
-
-            match analyze_index_record(&font_path.path, &mut summary)? {
-                Some(record) => {
-                    summary.indexed_files += 1;
-                    next_records.insert(font_path.relative_path, record);
-                }
-                None => {
-                    if let Some(existing) = existing {
-                        summary.indexed_files += 1;
-                        next_records.insert(font_path.relative_path, existing);
+                    let existing = existing_records.remove(&font_path.relative_path);
+                    match existing {
+                        Some(existing)
+                            if index_record_matches_file(
+                                &existing,
+                                file_size,
+                                modified_at,
+                                &extension,
+                            ) =>
+                        {
+                            summary.skipped_unchanged_files += 1;
+                            summary.indexed_files += 1;
+                            next_records.insert(font_path.relative_path, existing);
+                        }
+                        existing => match analyze_index_record(&font_path.path, &mut summary)? {
+                            Some(record) => {
+                                records_changed = true;
+                                summary.indexed_files += 1;
+                                next_records.insert(font_path.relative_path, record);
+                            }
+                            None => {
+                                if let Some(existing) = existing {
+                                    summary.indexed_files += 1;
+                                    next_records.insert(font_path.relative_path, existing);
+                                }
+                            }
+                        },
                     }
                 }
             }
+
+            on_progress(IndexProgress {
+                processed_files: idx + 1,
+                total_files,
+            });
         }
 
         summary.unavailable_files = existing_records.len();
+        if !existing_records.is_empty() || meta.total_font_files != next_records.len() as u64 {
+            records_changed = true;
+        }
 
-        let meta = build_meta_record(&root_path, unix_timestamp_now(), next_records.iter());
-        self.write_rebuilt_index(&meta, &next_records)?;
+        if records_changed {
+            let meta = build_meta_record(&root_path, unix_timestamp_now(), next_records.iter());
+            self.write_rebuilt_index(&meta, &next_records)?;
+        }
         Ok(summary)
     }
 
@@ -989,7 +1054,7 @@ fn encode_reverse_paths(paths: &BTreeSet<String>) -> String {
     paths.iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
-fn decode_reverse_paths(value: &str) -> Vec<String> {
+pub fn decode_reverse_paths(value: &str) -> Vec<String> {
     value
         .lines()
         .filter(|line| !line.is_empty())
@@ -1048,8 +1113,8 @@ fn build_meta_record<'a>(
         for name in &record.names {
             meta.total_names += 1;
             match name.name_id {
-                1 => meta.family_name_count += 1,
-                2 => meta.subfamily_name_count += 1,
+                1 | 16 => meta.family_name_count += 1,
+                2 | 17 => meta.subfamily_name_count += 1,
                 4 => meta.full_name_count += 1,
                 6 => meta.postscript_name_count += 1,
                 _ => {}
@@ -1344,6 +1409,106 @@ mod tests {
             super::system_time_to_unix_timestamp_nanos(first),
             super::system_time_to_unix_timestamp_nanos(second)
         );
+    }
+
+    #[test]
+    fn meta_record_counts_typographic_family_and_subfamily_names() {
+        let mut records = BTreeMap::new();
+        records.insert(
+            "Family.ttf".to_owned(),
+            record(vec![
+                name("Legacy Family", 1, 400, false, 0),
+                name("Preferred Family", 16, 400, false, 0),
+                name("Legacy Regular", 2, 400, false, 0),
+                name("Preferred Regular", 17, 400, false, 0),
+                name("Family Full", 4, 400, false, 0),
+                name("FamilyPS", 6, 400, false, 0),
+            ]),
+        );
+
+        let meta = build_meta_record(std::path::Path::new("."), 0, records.iter());
+
+        assert_eq!(meta.total_names, 6);
+        assert_eq!(meta.family_name_count, 2);
+        assert_eq!(meta.subfamily_name_count, 2);
+        assert_eq!(meta.full_name_count, 1);
+        assert_eq!(meta.postscript_name_count, 1);
+    }
+
+    #[test]
+    fn update_bound_root_skips_rewrite_when_files_are_unchanged() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+        let font_path = font_root.join("unchanged.ttf");
+        fs::write(&font_path, b"dummy font bytes")?;
+        let metadata = fs::metadata(&font_path)?;
+        let modified_at = super::system_time_to_unix_timestamp_nanos(metadata.modified()?);
+
+        let root_path = canonicalize_font_root(&font_root)?;
+        let mut records = BTreeMap::new();
+        records.insert(
+            "unchanged.ttf".to_owned(),
+            FontFileIndexRecord {
+                file_size: metadata.len(),
+                modified_at,
+                extension: "ttf".to_owned(),
+                names: vec![name("Unchanged Family", 1, 400, false, 0)],
+            },
+        );
+        let meta = build_meta_record(&root_path, 42, records.iter());
+        let mut index = FontIndex::open(&db_path)?;
+        index.write_rebuilt_index(&meta, &records)?;
+
+        let summary = index.update_bound_root(&font_root)?;
+
+        assert_eq!(summary.scanned_files, 1);
+        assert_eq!(summary.skipped_unchanged_files, 1);
+        assert_eq!(summary.indexed_files, 1);
+        assert_eq!(summary.unavailable_files, 0);
+        assert_eq!(
+            index.read_meta_record()?.expect("meta exists").scanned_at,
+            42
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn update_bound_root_with_progress_reports_all_steps() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+        let mut records = BTreeMap::new();
+        for file_name in ["a.ttf", "b.ttf"] {
+            let font_path = font_root.join(file_name);
+            fs::write(&font_path, b"dummy")?;
+            let metadata = fs::metadata(&font_path)?;
+            records.insert(
+                file_name.to_owned(),
+                FontFileIndexRecord {
+                    file_size: metadata.len(),
+                    modified_at: super::system_time_to_unix_timestamp_nanos(metadata.modified()?),
+                    extension: "ttf".to_owned(),
+                    names: vec![name("Test Family", 1, 400, false, 0)],
+                },
+            );
+        }
+
+        let root_path = canonicalize_font_root(&font_root)?;
+        let meta = build_meta_record(&root_path, 42, records.iter());
+        let mut index = FontIndex::open(&db_path)?;
+        index.write_rebuilt_index(&meta, &records)?;
+
+        let mut events = Vec::new();
+        let summary = index.update_bound_root_with_progress(&font_root, |progress| {
+            events.push((progress.processed_files, progress.total_files));
+        })?;
+
+        assert_eq!(summary.skipped_unchanged_files, 2);
+        assert_eq!(events, vec![(0, 2), (1, 2), (2, 2)]);
+        Ok(())
     }
 
     fn record(names: Vec<FontNameRecord>) -> FontFileIndexRecord {

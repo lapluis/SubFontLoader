@@ -133,7 +133,17 @@ fn parse_override_block(
 
     while let Some(command_offset) = block[index..].find('\\') {
         index += command_offset + 1;
-        let command = &block[index..];
+        let rest = &block[index..];
+        let command = rest.trim_start();
+        index += rest.len() - command.len();
+
+        if let Some((inner, consumed)) = parse_transform_block(command) {
+            if let Some(first_slash) = inner.find('\\') {
+                parse_override_block(&inner[first_slash..], original_style, style_fonts, usage);
+            }
+            index += consumed;
+            continue;
+        }
 
         if starts_with_ci(command, "fn") {
             let (font_name, consumed) = read_command_argument(&command[2..]);
@@ -147,16 +157,78 @@ fn parse_override_block(
 
         if starts_with_ci(command, "r") {
             let (style_name, consumed) = read_command_argument(&command[1..]);
-            let reset_style = if style_name.trim().is_empty() {
-                original_style
-            } else {
-                style_name
-            };
-            add_style_font(reset_style, style_fonts, usage);
+            let trimmed = style_name.trim();
+            if trimmed.is_empty() {
+                add_style_font(original_style, style_fonts, usage);
+            } else if style_fonts.contains_key(&style_key(trimmed))
+                || !is_vsfiltermod_r_tag(trimmed)
+            {
+                add_style_font(trimmed, style_fonts, usage);
+            }
             index += 1 + consumed;
             continue;
         }
     }
+}
+
+fn parse_transform_block(command: &str) -> Option<(&str, usize)> {
+    let mut chars = command.char_indices();
+    let (_, first) = chars.next()?;
+    if !matches!(first, 't' | 'T') {
+        return None;
+    }
+
+    let mut open_paren_index = None;
+    for (idx, ch) in &mut chars {
+        if ch == '(' {
+            open_paren_index = Some(idx);
+            break;
+        }
+        if !ch.is_whitespace() {
+            return None;
+        }
+    }
+
+    let open_paren = open_paren_index?;
+    let content_start = open_paren + 1;
+    let mut depth = 1usize;
+
+    for (offset, ch) in command[content_start..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner_end = content_start + offset;
+                    return Some((&command[content_start..inner_end], inner_end + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some((&command[content_start..], command.len()))
+}
+
+fn is_vsfiltermod_r_tag(arg: &str) -> bool {
+    for prefix in ["ndx", "ndy", "ndz", "nds", "nd"] {
+        if let Some(rest) = strip_prefix_ci(arg, prefix) {
+            let rest = rest.trim_start();
+            return rest.is_empty()
+                || rest.starts_with(|ch: char| {
+                    ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | '(')
+                });
+        }
+    }
+
+    false
+}
+
+fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let actual_prefix = value.get(..prefix.len())?;
+    actual_prefix
+        .eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix.len()..])
 }
 
 fn read_command_argument(value: &str) -> (&str, usize) {
@@ -201,7 +273,11 @@ fn normalize_font_name(value: &str) -> Option<String> {
 }
 
 fn style_key(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
+    value
+        .trim()
+        .trim_start_matches('*')
+        .trim()
+        .to_ascii_lowercase()
 }
 
 fn starts_with_ci(value: &str, prefix: &str) -> bool {
@@ -330,5 +406,59 @@ mod tests {
         assert!(usage.missing_styles.contains("Missing"));
         assert!(usage.required_fonts.contains("Arial"));
         assert!(usage.declared_but_unused_fonts.is_empty());
+    }
+
+    #[test]
+    fn transform_tags_strip_outer_parentheses_for_fn_and_r() {
+        let usage = analyze_ass_text(concat!(
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,Arial\n",
+            "Style: Alt,Times New Roman\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Default,{\\t(0,500,\\fnFancy Sans)\\t(0,500,\\rAlt)}hi ",
+            "{\\t(0,500,\\fnFont (Bold))}{\\fnTop (Regular)}\n",
+        ));
+
+        assert!(usage.required_fonts.contains("Arial"));
+        assert!(usage.required_fonts.contains("Fancy Sans"));
+        assert!(usage.required_fonts.contains("Times New Roman"));
+        assert!(usage.required_fonts.contains("Font (Bold)"));
+        assert!(usage.required_fonts.contains("Top (Regular)"));
+        assert!(usage.inline_fonts.contains("Fancy Sans"));
+        assert!(usage.inline_fonts.contains("Font (Bold)"));
+        assert!(usage.missing_styles.is_empty());
+    }
+
+    #[test]
+    fn vsfiltermod_rnd_tags_do_not_report_missing_styles() {
+        let usage = analyze_ass_text(concat!(
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,Arial\n",
+            "Style: nd10,CustomFont\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Default,{\\rnd10\\rndx-4\\rndz2.5\\rnd(3)}hello\n",
+        ));
+
+        assert!(usage.missing_styles.is_empty());
+        assert!(usage.required_fonts.contains("CustomFont"));
+    }
+
+    #[test]
+    fn leading_asterisk_in_style_names_matches_declared_style() {
+        let usage = analyze_ass_text(concat!(
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,Arial\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: *Default,hello\n",
+        ));
+
+        assert!(usage.missing_styles.is_empty());
+        assert!(usage.required_fonts.contains("Arial"));
     }
 }
