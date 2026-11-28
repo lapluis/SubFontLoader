@@ -5,6 +5,36 @@ use std::{
 
 use crate::{font::index::ResolveReport, session::LoadSummary};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultFilter {
+    #[default]
+    All,
+    Loaded,
+    Missing,
+    Failed,
+    SystemSkipped,
+    Unused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    Loaded,
+    Missing,
+    Failed,
+    SystemSkipped,
+    Unused,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultRow {
+    pub kind: RowKind,
+    pub status: String,
+    pub item: String,
+    pub detail: String,
+    pub location: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SubtitleLoadView {
     pub subtitle_count: usize,
@@ -199,6 +229,191 @@ impl SubtitleLoadView {
 
         output
     }
+
+    pub fn failed_total_count(&self) -> usize {
+        self.failed_local_font_count + self.failed_subtitle_files.len()
+    }
+
+    pub fn total_row_count(&self) -> usize {
+        self.loaded_local_font_count
+            + self.missing_alias_count
+            + self.failed_total_count()
+            + self.skipped_system_alias_count
+            + self.declared_but_unused_alias_count
+    }
+
+    pub fn count_for_filter(&self, filter: ResultFilter) -> usize {
+        match filter {
+            ResultFilter::All => self.total_row_count(),
+            ResultFilter::Loaded => self.loaded_local_font_count,
+            ResultFilter::Missing => self.missing_alias_count,
+            ResultFilter::Failed => self.failed_total_count(),
+            ResultFilter::SystemSkipped => self.skipped_system_alias_count,
+            ResultFilter::Unused => self.declared_but_unused_alias_count,
+        }
+    }
+
+    pub fn summary_banner(&self) -> String {
+        let mut parts = vec![format!(
+            "Session active: {} local loaded",
+            self.loaded_local_font_count
+        )];
+        let failed = self.failed_total_count();
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        parts.push(format!("{} missing", self.missing_alias_count));
+        parts.push(format!(
+            "{} system skipped",
+            self.skipped_system_alias_count
+        ));
+        parts.push(format!("{} unused", self.declared_but_unused_alias_count));
+
+        format!(
+            "{}  ({} subtitle file(s), {} required font(s))",
+            parts.join("  |  "),
+            self.subtitle_count,
+            self.required_alias_count
+        )
+    }
+
+    pub fn rows(&self, filter: ResultFilter) -> Vec<ResultRow> {
+        let mut rows = Vec::new();
+
+        if matches!(filter, ResultFilter::All | ResultFilter::Failed) {
+            for failure in &self.failed_local_fonts {
+                rows.push(ResultRow {
+                    kind: RowKind::Failed,
+                    status: "Load Failed".to_owned(),
+                    item: font_file_label(&failure.font_path),
+                    detail: collapse_single_line(&failure.error),
+                    location: failure.font_path.display().to_string(),
+                });
+            }
+
+            for failure in &self.failed_subtitle_files {
+                let (item, detail, location) = match failure.split_once(": ") {
+                    Some((path_part, err_part)) => (
+                        font_file_label(Path::new(path_part)),
+                        collapse_single_line(err_part),
+                        path_part.to_owned(),
+                    ),
+                    None => (
+                        "Subtitle File".to_owned(),
+                        collapse_single_line(failure),
+                        "—".to_owned(),
+                    ),
+                };
+                rows.push(ResultRow {
+                    kind: RowKind::Failed,
+                    status: "Subtitle Error".to_owned(),
+                    item,
+                    detail,
+                    location,
+                });
+            }
+        }
+
+        if matches!(filter, ResultFilter::All | ResultFilter::Missing) {
+            for alias in &self.missing_aliases {
+                rows.push(ResultRow {
+                    kind: RowKind::Missing,
+                    status: "Missing".to_owned(),
+                    item: alias.clone(),
+                    detail: "Not found in indexed font library".to_owned(),
+                    location: "—".to_owned(),
+                });
+            }
+        }
+
+        if matches!(filter, ResultFilter::All | ResultFilter::Loaded) {
+            for group in &self.local_groups {
+                rows.push(ResultRow {
+                    kind: RowKind::Loaded,
+                    status: "Loaded".to_owned(),
+                    item: group.aliases.join(", "),
+                    detail: font_file_label(&group.font_path),
+                    location: group.font_path.display().to_string(),
+                });
+            }
+        }
+
+        if matches!(filter, ResultFilter::All | ResultFilter::SystemSkipped) {
+            for alias in &self.system_aliases {
+                rows.push(ResultRow {
+                    kind: RowKind::SystemSkipped,
+                    status: "System".to_owned(),
+                    item: alias.clone(),
+                    detail: "Already installed in Windows".to_owned(),
+                    location: "Windows Fonts".to_owned(),
+                });
+            }
+        }
+
+        if matches!(filter, ResultFilter::All | ResultFilter::Unused) {
+            for alias in &self.declared_but_unused_aliases {
+                rows.push(ResultRow {
+                    kind: RowKind::Unused,
+                    status: "Unused".to_owned(),
+                    item: alias.clone(),
+                    detail: "Declared in style, never used in dialogue".to_owned(),
+                    location: "—".to_owned(),
+                });
+            }
+        }
+
+        rows
+    }
+}
+
+pub fn overview_rows(
+    font_root: &Path,
+    index_summary: &str,
+    notice: Option<(RowKind, &str)>,
+) -> Vec<ResultRow> {
+    let mut rows = Vec::new();
+
+    if let Some((kind, message)) = notice {
+        let status = match kind {
+            RowKind::Failed => "Error",
+            _ => "Notice",
+        };
+        rows.push(ResultRow {
+            kind,
+            status: status.to_owned(),
+            item: "Session".to_owned(),
+            detail: collapse_single_line(message),
+            location: "—".to_owned(),
+        });
+    }
+
+    rows.push(ResultRow {
+        kind: RowKind::Info,
+        status: "Library".to_owned(),
+        item: "Font Directory".to_owned(),
+        detail: collapse_single_line(index_summary),
+        location: font_root.display().to_string(),
+    });
+    rows.push(ResultRow {
+        kind: RowKind::Info,
+        status: "Tip".to_owned(),
+        item: "Drag & Drop Subtitles".to_owned(),
+        detail: "Drop .ass, .ssa, .zip, .7z, or .rar files anywhere in the window".to_owned(),
+        location: "Auto-resolves required fonts".to_owned(),
+    });
+    rows.push(ResultRow {
+        kind: RowKind::Info,
+        status: "Tip".to_owned(),
+        item: "Quick Copy".to_owned(),
+        detail: "Double-click any row to copy its font/item name to the clipboard".to_owned(),
+        location: "Double-click shortcut".to_owned(),
+    });
+
+    rows
+}
+
+pub(super) fn collapse_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn path_set<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> BTreeSet<PathBuf> {
@@ -347,6 +562,80 @@ mod tests {
 
         assert!(rendered.contains("Failed subtitle files: 1\n"));
         assert!(rendered.contains("[SUBTITLE FILES FAILED]\n- bad.ass: failed to read bad.ass\n"));
+    }
+
+    #[test]
+    fn rows_order_problems_before_loaded_and_filter_accurately() {
+        let loaded_path = PathBuf::from("Fonts").join("Alpha.ttf");
+        let failed_path = PathBuf::from("Fonts").join("Beta.ttf");
+        let report = ResolveReport {
+            matched: vec![
+                ResolvedFont {
+                    requested_name: "Alpha Family".to_owned(),
+                    matches: vec![font_match(&loaded_path, "Alpha Family", "family_name")],
+                },
+                ResolvedFont {
+                    requested_name: "Beta Family".to_owned(),
+                    matches: vec![font_match(&failed_path, "Beta Family", "family_name")],
+                },
+            ],
+            missing: vec!["Missing Sans".to_owned()],
+            unique_font_paths: vec![loaded_path.clone(), failed_path.clone()],
+        };
+        let load_summary = LoadSummary {
+            loaded: vec![LoadedFont { path: loaded_path }],
+            failed: vec![FailedFont {
+                path: failed_path,
+                error: "line 1\nline 2".to_owned(),
+            }],
+        };
+
+        let mut view = SubtitleLoadView::from_resolve_report(
+            2,
+            4,
+            vec!["Unused Font".to_owned()],
+            vec!["System Font".to_owned()],
+            report,
+            &load_summary,
+        );
+        view.failed_subtitle_files
+            .push("dir/bad.ass: invalid header".to_owned());
+
+        let all_rows = view.rows(super::ResultFilter::All);
+        assert_eq!(all_rows.len(), 6);
+        assert_eq!(all_rows[0].status, "Load Failed");
+        assert_eq!(all_rows[0].detail, "line 1 line 2");
+        assert_eq!(all_rows[1].status, "Subtitle Error");
+        assert_eq!(all_rows[1].item, "bad.ass");
+        assert_eq!(all_rows[2].status, "Missing");
+        assert_eq!(all_rows[3].status, "Loaded");
+        assert_eq!(all_rows[4].status, "System");
+        assert_eq!(all_rows[5].status, "Unused");
+
+        assert_eq!(view.count_for_filter(super::ResultFilter::All), 6);
+        assert_eq!(view.count_for_filter(super::ResultFilter::Failed), 2);
+        assert_eq!(view.count_for_filter(super::ResultFilter::Missing), 1);
+        assert_eq!(view.count_for_filter(super::ResultFilter::Loaded), 1);
+        assert_eq!(view.count_for_filter(super::ResultFilter::SystemSkipped), 1);
+        assert_eq!(view.count_for_filter(super::ResultFilter::Unused), 1);
+        assert_eq!(view.rows(super::ResultFilter::Missing).len(), 1);
+        assert!(view.summary_banner().contains("1 local loaded"));
+        assert!(view.summary_banner().contains("2 failed"));
+    }
+
+    #[test]
+    fn overview_rows_include_notice_and_tips() {
+        let rows = super::overview_rows(
+            Path::new("D:\\Fonts"),
+            "Index ready: 10 file(s)",
+            Some((super::RowKind::Info, "Unloaded 3 font(s)")),
+        );
+
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].status, "Notice");
+        assert_eq!(rows[0].detail, "Unloaded 3 font(s)");
+        assert_eq!(rows[1].status, "Library");
+        assert_eq!(rows[1].location, "D:\\Fonts");
     }
 
     fn font_match(path: &Path, matched_name: &str, name_kind: &str) -> FontMatch {

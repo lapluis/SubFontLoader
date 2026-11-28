@@ -1,40 +1,52 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::{
     font::index::{FontIndexInspection, IndexProgress, ScanSummary},
     session::FontSession,
 };
 
-use super::{commands, config::GuiConfig, view_model::SubtitleLoadView};
+use super::{
+    commands,
+    config::GuiConfig,
+    view_model::{self, ResultFilter, ResultRow, RowKind, SubtitleLoadView, collapse_single_line},
+};
 
 #[derive(Debug)]
 pub struct AppState {
     pub config: GuiConfig,
     pub config_path: PathBuf,
-    pub exe_dir: PathBuf,
     pub font_root: PathBuf,
     pub db_path: PathBuf,
     pub index_status: IndexStatus,
     pub load_status: LoadStatus,
     pub font_session: Option<FontSession>,
     pub is_busy: bool,
+    pub active_filter: ResultFilter,
+    pub show_raw_text: bool,
+    pub displayed_rows: Vec<ResultRow>,
+    pub last_notice: Option<(RowKind, String)>,
+    pub status_hint: Option<String>,
 }
 
 impl AppState {
-    pub fn new(config: GuiConfig, config_path: PathBuf, exe_dir: PathBuf) -> Self {
-        let font_root = config.resolved_font_root(&exe_dir);
+    pub fn new(config: GuiConfig, config_path: PathBuf, exe_dir: &Path) -> Self {
+        let font_root = config.resolved_font_root(exe_dir);
         let db_path = exe_dir.join(commands::INDEX_FILE_NAME);
 
         Self {
             config,
             config_path,
-            exe_dir,
             font_root,
             db_path,
             index_status: IndexStatus::Unknown,
             load_status: LoadStatus::Idle,
             font_session: Some(FontSession::new()),
             is_busy: false,
+            active_filter: ResultFilter::All,
+            show_raw_text: false,
+            displayed_rows: Vec::new(),
+            last_notice: None,
+            status_hint: None,
         }
     }
 
@@ -47,6 +59,104 @@ impl AppState {
 
     pub fn has_active_load(&self) -> bool {
         matches!(&self.load_status, LoadStatus::Loaded(_)) || self.loaded_font_count() > 0
+    }
+
+    pub fn window_title(&self) -> String {
+        if self.is_busy {
+            format!("{} — Working...", commands::APP_TITLE)
+        } else if self.loaded_font_count() > 0 {
+            format!(
+                "{} — {} Font(s) Active",
+                commands::APP_TITLE,
+                self.loaded_font_count()
+            )
+        } else {
+            commands::APP_TITLE.to_owned()
+        }
+    }
+
+    pub fn banner_text(&self) -> String {
+        match &self.load_status {
+            LoadStatus::AnalyzingSubtitles => {
+                "Analyzing subtitle files and resolving required fonts...".to_owned()
+            }
+            LoadStatus::Loaded(view) => view.summary_banner(),
+            LoadStatus::UnloadFailed(error) => {
+                format!("Unload incomplete: {}", collapse_single_line(error))
+            }
+            LoadStatus::Failed(error) => {
+                format!("Load failed: {}", collapse_single_line(error))
+            }
+            LoadStatus::Idle => {
+                if matches!(
+                    self.index_status,
+                    IndexStatus::Building { .. }
+                        | IndexStatus::Updating { .. }
+                        | IndexStatus::Inspecting
+                ) || !self.index_status.is_ready()
+                {
+                    self.index_status.status_text()
+                } else if let Some((_, notice)) = &self.last_notice {
+                    format!(
+                        "{notice}  —  Drop .ass, .ssa, .zip, .7z, or .rar files here to load fonts."
+                    )
+                } else {
+                    "Ready — Drag & drop .ass, .ssa, .zip, .7z, or .rar files anywhere in this window, or use Load Files / Load Folder.".to_owned()
+                }
+            }
+        }
+    }
+
+    pub fn index_overview_label(&self) -> String {
+        match &self.index_status {
+            IndexStatus::Building { .. } => "Scanning font library...".to_owned(),
+            IndexStatus::Updating { .. } => "Updating font index...".to_owned(),
+            IndexStatus::Ready {
+                scanned_files,
+                indexed_files,
+                ..
+            } => format!("{indexed_files} indexed / {scanned_files} discovered font file(s)"),
+            IndexStatus::Failed(error) => {
+                format!("Index failed: {}", collapse_single_line(error))
+            }
+            _ => self.index_status.status_text(),
+        }
+    }
+
+    pub fn compute_rows(&self) -> Vec<ResultRow> {
+        match &self.load_status {
+            LoadStatus::Loaded(view) => view.rows(self.active_filter),
+            _ => view_model::overview_rows(
+                &self.font_root,
+                &self.index_overview_label(),
+                self.last_notice
+                    .as_ref()
+                    .map(|(kind, text)| (*kind, text.as_str())),
+            ),
+        }
+    }
+
+    pub fn filter_button_label(&self, filter: ResultFilter, base_name: &str) -> String {
+        match &self.load_status {
+            LoadStatus::Loaded(view) => {
+                let count = view.count_for_filter(filter);
+                if self.active_filter == filter {
+                    format!("● {base_name} ({count})")
+                } else {
+                    format!("{base_name} ({count})")
+                }
+            }
+            _ => base_name.to_owned(),
+        }
+    }
+
+    pub fn session_status_text(&self) -> String {
+        let count = self.loaded_font_count();
+        if count > 0 {
+            format!("Session: {count} font(s) loaded")
+        } else {
+            "Session: idle".to_owned()
+        }
     }
 }
 
@@ -265,5 +375,72 @@ impl LoadStatus {
             Self::UnloadFailed(error) => format!("Unload failed: {error}"),
             Self::Failed(error) => format!("Load failed: {error}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> AppState {
+        AppState::new(
+            GuiConfig::default(),
+            PathBuf::from("sub_font_loader.toml"),
+            Path::new("D:\\App"),
+        )
+    }
+
+    #[test]
+    fn window_title_reflects_busy_and_idle_states() {
+        let mut state = test_state();
+        assert_eq!(state.window_title(), commands::APP_TITLE);
+
+        state.is_busy = true;
+        assert_eq!(state.window_title(), "Sub Font Loader — Working...");
+    }
+
+    #[test]
+    fn index_overview_label_stays_stable_during_progress_ticks() {
+        let mut state = test_state();
+        state.index_status = IndexStatus::Building {
+            processed_files: 1,
+            total_files: 100,
+        };
+        let first = state.index_overview_label();
+
+        state.index_status = IndexStatus::Building {
+            processed_files: 50,
+            total_files: 100,
+        };
+        let second = state.index_overview_label();
+
+        assert_eq!(first, second);
+        assert_eq!(first, "Scanning font library...");
+    }
+
+    #[test]
+    fn filter_button_label_includes_active_marker_and_count_when_loaded() {
+        let mut state = test_state();
+        assert_eq!(
+            state.filter_button_label(ResultFilter::Missing, "Missing"),
+            "Missing"
+        );
+
+        let view = SubtitleLoadView {
+            missing_aliases: vec!["A".to_owned(), "B".to_owned()],
+            missing_alias_count: 2,
+            ..Default::default()
+        };
+        state.load_status = LoadStatus::Loaded(view);
+        state.active_filter = ResultFilter::Missing;
+
+        assert_eq!(
+            state.filter_button_label(ResultFilter::Missing, "Missing"),
+            "● Missing (2)"
+        );
+        assert_eq!(
+            state.filter_button_label(ResultFilter::All, "All"),
+            "All (2)"
+        );
     }
 }

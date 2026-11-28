@@ -215,10 +215,11 @@ Behavior:
 
 - On startup it checks the index and applies incremental updates when `auto_index_on_startup` is enabled (skipping database rewrites when no indexed file has changed).
 - Subtitle files, directories, or `.zip`/`.7z`/`.rar` subtitle archives passed through argv or drag-and-drop are supported; startup inputs are auto-loaded when `auto_load_startup_subtitles` is enabled.
-- Separate **Load Subtitle Files** (supports `.ass`, `.ssa`, `.zip`, `.7z`, `.rar`) and **Load Subtitle Dir** buttons, in-window configuration checkboxes, and a progress bar during indexing.
+- Separate **Load Files / Archive...** (supports `.ass`, `.ssa`, `.zip`, `.7z`, `.rar`) and **Load Folder...** buttons, in-window configuration checkboxes, a progress bar during indexing, and a native multi-pane status bar.
+- Categorized, color-coded results table with filter buttons (`All`, `Loaded`, `Missing`, `Failed`, `System`, `Unused`), double-click row copy, **Copy Report**, and a **Raw Text View** / **Table View** toggle.
 - With `avoid_system_fonts`, aliases already provided by system-installed fonts are skipped.
 - Switching the font directory rebuilds the index for the new root; Update Index performs an incremental update for the current root.
-- The Load Subtitle Files button changes to Unload Fonts after a load completes, and additional loads or drag-and-drop inputs are ignored until the current load is unloaded.
+- The Load Files / Archive... button changes to Unload Fonts after a load completes, and additional loads or drag-and-drop inputs are ignored until the current load is unloaded.
 - The window enforces a minimum size so controls stay visible when resized.
 - Fonts that fail to unload stay in the session, and pressing Unload Fonts again retries them.
 
