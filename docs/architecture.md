@@ -1,10 +1,10 @@
 # Architecture & Module Structure
 
-This document describes the layered architecture, module boundaries, and core runtime workflows of **SubFontLoader**.
+This document describes the layered architecture, strict module dependency matrix, and core runtime workflows of **SubFontLoader**.
 
 ## Layered Dependency Graph
 
-The crate follows a four-layer, unidirectional dependency structure so domain logic stays decoupled from the Windows GUI layer:
+The crate is structured into orthogonal foundation/domain modules coordinated by `service`, with `gui` interacting exclusively with `service`:
 
 ```mermaid
 flowchart TD
@@ -14,49 +14,70 @@ flowchart TD
     end
 
     subgraph Application["Application Service Layer"]
-        SVC["service\nindex startup/update · subtitle resolve & load · direct font/archive load"]
+        SVC["service\nManagedFontSession · startup/update/switch index · subtitle resolve & load · diagnostics · direct font/archive load"]
     end
 
-    subgraph Domain["Domain Layer"]
-        FONT["font\nnames · system · index (schema/store/query/export)"]
-        SUB["subtitle\nencoding · ass · fonts"]
+    subgraph Domain["Orthogonal Domain & Infrastructure Modules"]
+        IDX["index\nschema (v7) · store (redb/parallel/cancel) · query · system (in-memory cache)"]
+        FONT["font\nnames · style_match · glyphs"]
+        SUB["subtitle\nencoding · ass · fonts · compat · diagnostics"]
+        SCAN["scanner\nfiles (walkdir/drop/archive prep) · system_fonts (Windows dirs & registry)"]
         LOADER["font_loader\nwindows (Win32 GDI) · session (FontSession)"]
     end
 
-    subgraph Foundation["Foundation Layer"]
-        DISC["discover\ninput preparation · font/subtitle scanning · drop classification & [Fonts] validation"]
+    subgraph Core["Zero-Dependency Core"]
+        MODEL["model\nWeightRequest · FontSpecRequest · normalize_font_name"]
         ARCH["archive\nsafe ZIP / 7z / RAR extraction with budgets"]
     end
 
     BIN_GUI --> GUI
     GUI --> SVC
-    GUI --> LOADER
-    GUI --> DISC
 
+    SVC --> IDX
     SVC --> FONT
     SVC --> SUB
+    SVC --> SCAN
     SVC --> LOADER
-    SVC --> DISC
+    SVC --> MODEL
+    SVC --> ARCH
 
-    FONT --> DISC
-    LOADER --> ARCH
-    DISC --> ARCH
+    IDX --> FONT
+    IDX --> MODEL
+    FONT --> MODEL
+    SUB --> MODEL
+    SCAN --> ARCH
 ```
+
+## Module Dependency Matrix
+
+The following internal dependency boundaries are enforced by automated tests in `src/lib.rs`:
+
+| Module | Allowed Internal Dependencies (`crate::*`) |
+| --- | --- |
+| `model` | *(none)* |
+| `archive` | *(none)* |
+| `font_loader` | *(none)* |
+| `scanner` | `archive` |
+| `font` | `model` |
+| `subtitle` | `model` |
+| `index` | `model`, `font` |
+| `service` | `model`, `archive`, `scanner`, `font`, `subtitle`, `index`, `font_loader` |
+| `gui` | `service` |
 
 ## GUI Drag-and-Drop Loading Flow
 
-When files are dropped onto `SubFontLoader.exe` (or selected via the Load buttons), inputs are classified in `discover::classify_dropped_inputs` and routed through `service`:
+When files are dropped onto `SubFontLoader.exe` (or selected via the Load buttons), `gui` delegates classification and execution strictly through `service`:
 
 ```mermaid
 flowchart LR
-    DROP["Dropped / Selected Inputs"] --> CLASSIFY["discover::classify_dropped_inputs"]
+    DROP["Dropped / Selected Inputs"] --> CLASSIFY["service::classify_dropped_inputs"]
 
     CLASSIFY -->|"All .ttf/.otf/.ttc/.otc"| DIRECT_FILES["service::load_direct_font_files\n(no index required)"]
-    CLASSIFY -->|"Single *[Fonts].zip/.7z/.rar"| DIRECT_ARC["discover::prepare_direct_font_archive\n(verify flat root, fonts only)"]
-    CLASSIFY -->|"Subtitles / Folders / Other Archives"| SUB_FLOW["service::resolve_and_load_subtitles\n(requires ready FontIndex)"]
+    CLASSIFY -->|"Single *[Fonts].zip/.7z/.rar"| DIRECT_ARC["service::load_direct_font_archive\n(verify flat root, fonts only)"]
+    CLASSIFY -->|"Subtitles / Folders / Other Archives"| SUB_FLOW["service::resolve_and_load_subtitles_with_options\n(requires ready FontIndex)"]
 
     DIRECT_ARC --> DIRECT_FILES
-    DIRECT_FILES --> SESSION["font_loader::FontSession\n(registers GDI fonts & owns temp extractions)"]
+    DIRECT_FILES --> SESSION["service::ManagedFontSession\n(FontSession dropped before Vec<ArchiveExtraction>)"]
     SUB_FLOW --> SESSION
 ```
 
@@ -64,36 +85,41 @@ flowchart LR
 
 ```text
 src/
-├── lib.rs                  # Public crate facade
+├── lib.rs                  # Public crate facade and architecture boundary tests
 ├── main.rs                 # Native Windows GUI launcher (`SubFontLoader.exe`)
+├── model.rs                # Shared value types (WeightRequest, FontSpecRequest) and normalize_font_name
 ├── archive.rs              # Safe ZIP/7z/RAR extraction with path-traversal checks and size budgets
-├── discover.rs             # Directory/archive input prep, font/subtitle discovery, drop classification
-├── service/
-│   ├── mod.rs              # Cross-module indexing, subtitle resolution, and direct font loading workflows
-│   └── diagnostics.rs      # Subtitle diagnostic aggregation and on-demand glyph coverage checks
+├── scanner/
+│   ├── mod.rs              # File & system font discovery facade
+│   ├── files.rs            # Directory/archive input prep, font/subtitle scanning, drop classification, paths_equal
+│   └── system_fonts.rs     # Windows system font directory & registry font path enumeration
 ├── font/
-│   ├── mod.rs              # Font analysis facade and shared OpenType helpers
-│   ├── names.rs            # ttf-parser name/head/OS2/maxp decoding and alias synthesis
+│   ├── mod.rs              # Pure static font analysis facade
+│   ├── names.rs            # ttf-parser name/head/OS2/maxp decoding, alias synthesis, is_family_name_id
 │   ├── style_match.rs      # Bold/weight/italic style matching and direct-binding rules
-│   ├── glyphs.rs           # On-demand cmap UTF-32 glyph coverage checker
-│   ├── system.rs           # Windows system font directory & registry scanning cache
-│   └── index/
-│       ├── mod.rs          # FontIndex facade and public index types
-│       ├── schema.rs       # Internal redb table definitions, records, and bincode codecs
-│       ├── store.rs        # Index open/parallel rebuild/incremental update, cancellation, and inspection logic
-│       └── query.rs        # Name normalization, query session caching, style-aware lookup, and duplicate arbitration
+│   └── glyphs.rs           # On-demand cmap UTF-32 glyph coverage checker
 ├── subtitle/
-│   ├── mod.rs              # Subtitle analysis facade
+│   ├── mod.rs              # Pure subtitle analysis facade
 │   ├── encoding.rs         # BOM, ASS charset hint, and CJK fallback decoding
 │   ├── diagnostics.rs      # Structured subtitle warning types and ASS charset validation
 │   ├── compat.rs           # Suffix anti-patterns and locale-decoupled CJK compatibility rules
 │   ├── ass.rs              # ASS/SSA section, style, embedded section, and dialogue parser
 │   └── fonts.rs            # Lazy inline state machine, character collection, and style checks
+├── index/
+│   ├── mod.rs              # Local redb index and in-memory system font library facade
+│   ├── schema.rs           # Internal redb Schema v7 table definitions, records, and bincode codecs
+│   ├── store.rs            # redb store, metadata pre-filtering incremental diff, compaction, cancellation, parallel parsing
+│   ├── query.rs            # MultimapTable reverse lookup, IndexQuerySession caching, style-aware resolution, duplicate arbitration
+│   └── system.rs           # SystemFontLibrary in-memory cache built from caller-provided paths
 ├── font_loader/
-│   ├── mod.rs              # Font registration facade (re-exported as `session` in lib.rs for compatibility)
+│   ├── mod.rs              # Pure Win32 GDI font loader facade
 │   ├── windows.rs          # Win32 GDI wrappers (Add/RemoveFontResourceW, WM_FONTCHANGE)
-│   └── session.rs          # FontSession load/unload lifecycle, retry retention, and temp archive ownership
-└── gui/                    # Native Windows GUI
+│   └── session.rs          # Pure FontSession registration list, reverse-order unload, and retry retention
+├── service/
+│   ├── mod.rs              # Application service facade, index/subtitle/direct-font workflows, and read-only type re-exports
+│   ├── session.rs          # ManagedFontSession combining FontSession and Vec<ArchiveExtraction> with safe drop ordering
+│   └── diagnostics.rs      # Subtitle diagnostic aggregation and on-demand glyph coverage checks
+└── gui/                    # Native Windows GUI (depends strictly on `crate::service`)
     ├── mod.rs              # GUI entrypoint exports (run, show_startup_error)
     ├── app/
     │   ├── mod.rs          # MainWindow setup, worker orchestration, and event application
@@ -105,25 +131,26 @@ src/
     ├── config.rs           # TOML config persistence
     ├── state.rs            # AppState, IndexStatus, and LoadStatus state machine
     ├── view_model.rs       # SubtitleLoadView, ResultRow filtering, and text report rendering
-    └── worker.rs           # Background task/event adapter delegating to `service`
+    └── worker.rs           # Background task/event adapter delegating exclusively to `service`
 ```
 
 ## Module Responsibilities
 
 | Layer | Module | Responsibility |
 | --- | --- | --- |
-| **Foundation** | `archive` | Safe `.zip`/`.7z`/`.rar` extraction with path-traversal validation, entry/size budgets, and RAII `ArchiveExtraction` temp directories. |
-| **Foundation** | `discover` | Unified directory/archive input preparation, recursive/top-level font & subtitle scanning with structured warnings, drop classification, flat `[Fonts]` archive validation, and `paths_equal`. |
-| **Domain** | `font::names` | OpenType/TrueType face parsing and name-table alias extraction via `ttf-parser`. |
-| **Domain** | `font::system` | Windows system font directory scanning (`WINDIR\Fonts`, `LOCALAPPDATA\Microsoft\Windows\Fonts`) and cached normalized alias set. |
-| **Domain** | `font::index` | Encapsulated `redb` database with internal schema/codecs, incremental updates, and normalized reverse lookup. |
-| **Domain** | `subtitle` | Subtitle encoding detection, ASS/SSA section parsing, and style/override-tag (`\fn`, `\r`, `\t(...)`) font usage analysis. |
-| **Domain** | `font_loader` | Win32 GDI registration, `WM_FONTCHANGE` broadcast, and `FontSession` lifecycle with `Drop` cleanup. |
-| **Application** | `service` | Application workflows: startup index check, incremental/full index updates, subtitle font resolution & loading, and direct font/archive loading. |
-| **Presentation** | `main.rs` / `gui` | Native WinSafe GUI and executable launcher (`SubFontLoader.exe`). |
+| **Core** | `model` | Shared cross-domain value types (`WeightRequest`, `FontSpecRequest`) and NFKC/case-folding `normalize_font_name`. |
+| **Core** | `archive` | Safe `.zip`/`.7z`/`.rar` extraction with path-traversal validation, entry/size budgets, and RAII `ArchiveExtraction` temp directories. |
+| **Infrastructure** | `scanner` | Directory/archive input preparation, recursive/top-level font & subtitle scanning, drop classification, flat `[Fonts]` archive validation, `paths_equal`, and Windows system font directory/registry path discovery. |
+| **Domain** | `font` | Pure static OpenType/TTC parsing (`names`), style-matching/fallback scoring (`style_match`), and on-demand `cmap` glyph coverage checks (`glyphs`). |
+| **Domain** | `subtitle` | Pure subtitle encoding detection, ASS/SSA section parsing, inline override-tag (`\fn`, `\r`, `\t(...)`) font usage analysis, and compatibility/syntax diagnostics. |
+| **Domain / Storage** | `index` | Encapsulated `redb` Schema v7 store with incremental metadata pre-filtering, `std::thread::scope` parallel parsing, `AtomicBool` cancellation, `IndexQuerySession` read caching, and `SystemFontLibrary` in-memory matching. |
+| **Infrastructure** | `font_loader` | Pure Win32 GDI registration (`AddFontResourceW`/`RemoveFontResourceW`), `WM_FONTCHANGE` broadcast, and `FontSession` reverse-order unload/retry tracking. |
+| **Application** | `service` | Application orchestration and GUI facade: `ManagedFontSession`, startup index inspection/update, index rebuild & root switching (`switch_font_root_with_cancel`), subtitle resolution & joint diagnostics, and direct font/archive loading. |
+| **Presentation** | `main.rs` / `gui` | Native WinSafe GUI and executable launcher (`SubFontLoader.exe`), strictly interacting only with `service`. |
 
 ## Key Design Decisions
 
-- **Encapsulated storage**: `redb` table definitions and `bincode` codecs are private to `font::index`.
-- **Safe temporary archive lifetimes**: When loading fonts from a flat `*[Fonts].{ext}` archive, `FontSession` takes ownership of the `ArchiveExtraction` handle so extracted files stay on disk while registered with Windows GDI and are automatically removed after unloading.
-- **Structured warnings over `stderr` printing**: Core library functions (`discover`, `font::index`) return structured warnings instead of writing to `stderr`, avoiding lost output under `windows_subsystem = "windows"`.
+- **Encapsulated storage & decoupled scanning**: `redb` table definitions and `bincode` codecs are private to `index`, and `index` never walks directories or reads the Windows registry directly—`service` feeds discovered paths from `scanner` into `index` while preserving `(file_size, modified_at, extension)` incremental pre-filtering.
+- **Deterministic temporary archive lifetimes**: `service::ManagedFontSession` stores `FontSession` before `Vec<ArchiveExtraction>`, guaranteeing Rust's field drop order unloads Windows GDI font registrations before removing temporary extraction directories.
+- **Strict GUI boundary**: `gui` depends exclusively on `service` (which re-exports read-only status/progress value types without DTO bloat), enforced by `architecture_tests::module_dependency_matrix_is_strictly_enforced`.
+- **Structured warnings over `stderr` printing**: Core library functions (`scanner`, `index`) return structured warnings instead of writing to `stderr`, avoiding lost output under `windows_subsystem = "windows"`.
