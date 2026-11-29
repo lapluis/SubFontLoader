@@ -68,7 +68,9 @@ src/
 ├── main.rs                 # Native Windows GUI launcher (`SubFontLoader.exe`)
 ├── archive.rs              # Safe ZIP/7z/RAR extraction with path-traversal checks and size budgets
 ├── discover.rs             # Directory/archive input prep, font/subtitle discovery, drop classification
-├── service.rs              # Cross-module indexing, subtitle resolution, and direct font loading workflows
+├── service/
+│   ├── mod.rs              # Cross-module indexing, subtitle resolution, and direct font loading workflows
+│   └── diagnostics.rs      # Subtitle diagnostic aggregation and on-demand glyph coverage checks
 ├── font/
 │   ├── mod.rs              # Font analysis facade and shared OpenType helpers
 │   ├── names.rs            # ttf-parser name/head/OS2/maxp decoding and alias synthesis
@@ -78,8 +80,8 @@ src/
 │   └── index/
 │       ├── mod.rs          # FontIndex facade and public index types
 │       ├── schema.rs       # Internal redb table definitions, records, and bincode codecs
-│       ├── store.rs        # Index open/rebuild/incremental update and inspection logic
-│       └── query.rs        # Name normalization, style-aware lookup, and duplicate arbitration
+│       ├── store.rs        # Index open/parallel rebuild/incremental update, cancellation, and inspection logic
+│       └── query.rs        # Name normalization, query session caching, style-aware lookup, and duplicate arbitration
 ├── subtitle/
 │   ├── mod.rs              # Subtitle analysis facade
 │   ├── encoding.rs         # BOM, ASS charset hint, and CJK fallback decoding
@@ -93,7 +95,10 @@ src/
 │   └── session.rs          # FontSession load/unload lifecycle, retry retention, and temp archive ownership
 └── gui/                    # Native Windows GUI
     ├── mod.rs              # GUI entrypoint exports (run, show_startup_error)
-    ├── app.rs              # MainWindow lifecycle, event wiring, and state transitions
+    ├── app/
+    │   ├── mod.rs          # MainWindow setup, worker orchestration, and event application
+    │   ├── events.rs       # Control event wiring and user action handlers
+    │   └── render.rs       # Layout fitting, result list syncing, and status/progress rendering
     ├── layout.rs           # Control builders, DPI sizing, and list row styling
     ├── dialogs.rs          # Win32 file/folder pickers, clipboard, and message box helpers
     ├── commands.rs         # UI labels and file name constants
