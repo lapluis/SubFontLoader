@@ -1,9 +1,7 @@
-mod export;
 mod query;
 mod schema;
 mod store;
 
-pub use export::{RawTableExportSummary, export_raw_tables_from_path};
 pub use query::{
     DuplicateFontConflict, FontMatch, FontSpecRequest, ResolveReport, ResolvedFont,
     normalize_font_name,

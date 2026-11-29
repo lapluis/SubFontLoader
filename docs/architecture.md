@@ -79,8 +79,7 @@ src/
 │       ├── mod.rs          # FontIndex facade and public index types
 │       ├── schema.rs       # Internal redb table definitions, records, and bincode codecs
 │       ├── store.rs        # Index open/rebuild/incremental update and inspection logic
-│       ├── query.rs        # Name normalization, style-aware lookup, and duplicate arbitration
-│       └── export.rs       # Flat name CSV and raw table (JSON/CSV) exporters
+│       └── query.rs        # Name normalization, style-aware lookup, and duplicate arbitration
 ├── subtitle/
 │   ├── mod.rs              # Subtitle analysis facade
 │   ├── encoding.rs         # BOM, ASS charset hint, and CJK fallback decoding
@@ -90,7 +89,7 @@ src/
 │   └── fonts.rs            # Lazy inline state machine, character collection, and style checks
 ├── font_loader/
 │   ├── mod.rs              # Font registration facade (re-exported as `session` in lib.rs for compatibility)
-│   ├── windows.rs          # Win32 GDI wrappers (Add/RemoveFontResourceW, WM_FONTCHANGE, EnumFontFamiliesExW)
+│   ├── windows.rs          # Win32 GDI wrappers (Add/RemoveFontResourceW, WM_FONTCHANGE)
 │   └── session.rs          # FontSession load/unload lifecycle, retry retention, and temp archive ownership
 └── gui/                    # Native Windows GUI
     ├── mod.rs              # GUI entrypoint exports (run, show_startup_error)
@@ -112,9 +111,9 @@ src/
 | **Foundation** | `discover` | Unified directory/archive input preparation, recursive/top-level font & subtitle scanning with structured warnings, drop classification, flat `[Fonts]` archive validation, and `paths_equal`. |
 | **Domain** | `font::names` | OpenType/TrueType face parsing and name-table alias extraction via `ttf-parser`. |
 | **Domain** | `font::system` | Windows system font directory scanning (`WINDIR\Fonts`, `LOCALAPPDATA\Microsoft\Windows\Fonts`) and cached normalized alias set. |
-| **Domain** | `font::index` | Encapsulated `redb` database with internal schema/codecs, incremental updates, normalized reverse lookup, and CSV/raw-table export. |
+| **Domain** | `font::index` | Encapsulated `redb` database with internal schema/codecs, incremental updates, and normalized reverse lookup. |
 | **Domain** | `subtitle` | Subtitle encoding detection, ASS/SSA section parsing, and style/override-tag (`\fn`, `\r`, `\t(...)`) font usage analysis. |
-| **Domain** | `font_loader` | Win32 GDI registration, `WM_FONTCHANGE` broadcast, `EnumFontFamiliesExW` enumeration, and `FontSession` lifecycle with `Drop` cleanup. |
+| **Domain** | `font_loader` | Win32 GDI registration, `WM_FONTCHANGE` broadcast, and `FontSession` lifecycle with `Drop` cleanup. |
 | **Application** | `service` | Application workflows: startup index check, incremental/full index updates, subtitle font resolution & loading, and direct font/archive loading. |
 | **Presentation** | `main.rs` / `gui` | Native WinSafe GUI and executable launcher (`SubFontLoader.exe`). |
 

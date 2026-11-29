@@ -136,16 +136,6 @@ impl ArchiveExtraction {
     pub fn root(&self) -> &Path {
         &self.root
     }
-
-    pub fn keep(&mut self) -> PathBuf {
-        let Some(temp_dir) = self.temp_dir.take() else {
-            return self.root.clone();
-        };
-
-        let path = temp_dir.keep();
-        self.root = path.clone();
-        path
-    }
 }
 
 pub fn is_supported_archive(path: &Path) -> bool {

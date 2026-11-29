@@ -125,6 +125,7 @@ impl FontIndex {
         Ok(summary)
     }
 
+    #[cfg(test)]
     pub fn rebuild_root(&mut self, root: &Path) -> Result<ScanSummary> {
         self.rebuild_root_with_progress(root, |_| {})
     }
@@ -142,6 +143,7 @@ impl FontIndex {
         Ok(summary)
     }
 
+    #[cfg(test)]
     pub fn update_bound_root(&mut self, root: &Path) -> Result<ScanSummary> {
         self.update_bound_root_with_progress(root, |_| {})
     }
@@ -256,39 +258,6 @@ impl FontIndex {
         Ok(summary)
     }
 
-    pub fn clear_index_data(&mut self) -> Result<()> {
-        let write_txn = self
-            .db
-            .begin_write()
-            .context("failed to start redb font index clear transaction")?;
-
-        write_txn
-            .delete_table(META_TABLE)
-            .context("failed to delete redb font index meta table")?;
-        write_txn
-            .delete_table(FORWARD_INDEX_TABLE)
-            .context("failed to delete redb font index forward table")?;
-        write_txn
-            .delete_table(REVERSE_INDEX_TABLE)
-            .context("failed to delete redb font index reverse table")?;
-
-        {
-            write_txn
-                .open_table(META_TABLE)
-                .context("failed to initialize redb font index meta table")?;
-            write_txn
-                .open_table(FORWARD_INDEX_TABLE)
-                .context("failed to initialize redb font index forward table")?;
-            write_txn
-                .open_table(REVERSE_INDEX_TABLE)
-                .context("failed to initialize redb font index reverse table")?;
-        }
-
-        write_txn
-            .commit()
-            .context("failed to commit redb font index clear transaction")
-    }
-
     pub fn active_font_root(&self) -> Result<Option<PathBuf>> {
         Ok(self
             .read_meta_record()?
@@ -312,33 +281,6 @@ impl FontIndex {
 
         let meta = build_empty_meta_record(&root_path);
         self.write_meta_record(&meta)
-    }
-
-    pub fn summary_for_root(&self, root: &Path) -> Result<ScanSummary> {
-        let root_path = canonicalize_font_root(root)?;
-        let root_text = path_to_db_text(&root_path);
-        let Some(meta) = self.read_meta_record()? else {
-            return Ok(ScanSummary {
-                root: root_path,
-                ..ScanSummary::default()
-            });
-        };
-
-        if !paths_equal_text(&meta.root_path, &root_text) {
-            return Ok(ScanSummary {
-                root: root_path,
-                ..ScanSummary::default()
-            });
-        }
-
-        if meta.schema_version != SCHEMA_VERSION {
-            return Ok(ScanSummary {
-                root: root_path,
-                ..ScanSummary::default()
-            });
-        }
-
-        summary_from_meta_for_root(&meta, root_path)
     }
 
     pub(super) fn read_meta_record(&self) -> Result<Option<MetaRecord>> {

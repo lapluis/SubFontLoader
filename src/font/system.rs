@@ -150,10 +150,6 @@ impl SystemFontLibrary {
     }
 }
 
-pub fn cached_system_font_aliases() -> &'static HashSet<String> {
-    &cached_system_font_library().aliases
-}
-
 pub fn cached_system_font_library() -> &'static SystemFontLibrary {
     SYSTEM_FONT_LIBRARY.get_or_init(build_system_font_library)
 }

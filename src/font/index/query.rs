@@ -1,5 +1,7 @@
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -12,12 +14,14 @@ use crate::font::{
     style_match::{StyleCandidate, StyleMatchQuality, WeightRequest, select_style_candidates},
 };
 
+#[cfg(test)]
+use super::store::path_to_db_text;
 use super::{
     schema::{
         FORWARD_INDEX_TABLE, FontFaceIndexRecord, FontFileIndexRecord, REVERSE_INDEX_TABLE, decode,
         decode_reverse_paths, is_family_name_id, name_kind,
     },
-    store::{FontIndex, path_to_db_text, read_current_meta_record, relative_path_to_path_buf},
+    store::{FontIndex, read_current_meta_record, relative_path_to_path_buf},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +197,7 @@ impl FontIndex {
         Ok(None)
     }
 
+    #[cfg(test)]
     pub fn resolve_font_specs(&self, requests: &[FontSpecRequest]) -> Result<ResolveReport> {
         let mut report = ResolveReport::default();
         let mut matched_by_name: BTreeMap<String, Vec<FontMatch>> = BTreeMap::new();
@@ -241,43 +246,6 @@ impl FontIndex {
                 requested_name,
                 matches,
             });
-        }
-
-        populate_unique_paths(&mut report);
-        Ok(report)
-    }
-
-    pub fn resolve_required_fonts<I, S>(&self, required_names: I) -> Result<ResolveReport>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let mut report = ResolveReport::default();
-        let mut seen_conflicts = HashSet::<(String, String)>::new();
-
-        for required_name in required_names {
-            let requested_name = required_name.as_ref().to_owned();
-            let raw_matches = self.query_name(&requested_name)?;
-
-            if raw_matches.is_empty() {
-                report.missing.push(requested_name);
-            } else {
-                let (selected_matches, conflicts) =
-                    arbitrate_duplicates_by_face(&requested_name, raw_matches);
-                for conflict in conflicts {
-                    let key = (
-                        requested_name.to_lowercase(),
-                        conflict.selected_relative_path.clone(),
-                    );
-                    if seen_conflicts.insert(key) {
-                        report.duplicate_conflicts.push(conflict);
-                    }
-                }
-                report.matched.push(ResolvedFont {
-                    requested_name,
-                    matches: selected_matches,
-                });
-            }
         }
 
         populate_unique_paths(&mut report);
@@ -617,38 +585,7 @@ fn build_duplicate_conflict(
     })
 }
 
-fn arbitrate_duplicates_by_face(
-    requested_name: &str,
-    raw_matches: Vec<FontMatch>,
-) -> (Vec<FontMatch>, Vec<DuplicateFontConflict>) {
-    let mut groups: BTreeMap<(Option<u16>, bool), Vec<FontMatch>> = BTreeMap::new();
-    for m in raw_matches {
-        groups
-            .entry((m.weight_class, m.is_italic))
-            .or_default()
-            .push(m);
-    }
-
-    let mut selected = Vec::new();
-    let mut conflicts = Vec::new();
-
-    for (_face_key, mut group) in groups {
-        sort_by_version_and_mtime(&mut group);
-        let winner_rel = group[0].relative_path.clone();
-        if let Some(conflict) = build_duplicate_conflict(requested_name, &group) {
-            conflicts.push(conflict);
-        }
-        for m in group {
-            if m.relative_path == winner_rel {
-                selected.push(m);
-            }
-        }
-    }
-
-    sort_font_matches(&mut selected);
-    (selected, conflicts)
-}
-
+#[cfg(test)]
 fn dedup_font_matches(matches: &mut Vec<FontMatch>) {
     sort_font_matches(matches);
     matches.dedup_by(|a, b| {
@@ -658,6 +595,7 @@ fn dedup_font_matches(matches: &mut Vec<FontMatch>) {
     });
 }
 
+#[cfg(test)]
 fn populate_unique_paths(report: &mut ResolveReport) {
     let mut seen_paths = HashSet::new();
     for resolved in &report.matched {

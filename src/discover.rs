@@ -9,65 +9,6 @@ use walkdir::WalkDir;
 
 use crate::archive::{self, ArchiveExtraction};
 
-pub struct PreparedInput {
-    scan_root: PathBuf,
-    _extraction: Option<ArchiveExtraction>,
-}
-
-impl PreparedInput {
-    pub fn scan_root(&self) -> &Path {
-        &self.scan_root
-    }
-}
-
-pub fn prepare_input(path: &Path, keep_extracted: bool) -> Result<PreparedInput> {
-    if path.is_dir() {
-        return Ok(PreparedInput {
-            scan_root: path.to_path_buf(),
-            _extraction: None,
-        });
-    }
-
-    if path.is_file() {
-        let mut extraction = archive::extract_to_temp(path)?;
-
-        if keep_extracted {
-            extraction.keep();
-        }
-
-        return Ok(PreparedInput {
-            scan_root: extraction.root().to_path_buf(),
-            _extraction: Some(extraction),
-        });
-    }
-
-    bail!(
-        "input must be a directory or archive file: {}",
-        path.display()
-    );
-}
-
-pub fn discover_fonts(root: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
-    let walker = if recursive {
-        WalkDir::new(root)
-    } else {
-        WalkDir::new(root).max_depth(1)
-    };
-
-    let mut fonts = Vec::new();
-
-    for entry in walker {
-        let entry = entry.with_context(|| format!("failed to scan {}", root.display()))?;
-
-        if entry.file_type().is_file() && is_supported_font(entry.path()) {
-            fonts.push(entry.path().to_path_buf());
-        }
-    }
-
-    fonts.sort();
-    Ok(fonts)
-}
-
 pub fn discover_fonts_lossy(root: &Path, recursive: bool) -> (Vec<PathBuf>, Vec<String>) {
     let walker = if recursive {
         WalkDir::new(root)
@@ -215,14 +156,6 @@ pub struct PreparedSubtitleInputs {
     pub paths: Vec<PathBuf>,
     pub warnings: Vec<String>,
     _extractions: Vec<ArchiveExtraction>,
-}
-
-pub fn discover_subtitle_paths<I, P>(inputs: I) -> Result<Vec<PathBuf>>
-where
-    I: IntoIterator<Item = P>,
-    P: AsRef<Path>,
-{
-    Ok(prepare_subtitle_inputs_with_options(inputs, true, false)?.paths)
 }
 
 pub fn prepare_subtitle_inputs<I, P>(inputs: I) -> Result<PreparedSubtitleInputs>

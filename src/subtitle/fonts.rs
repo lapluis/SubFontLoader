@@ -96,6 +96,7 @@ impl InlineFontState {
     }
 }
 
+#[cfg(test)]
 pub fn analyze_ass_text(text: &str) -> SubtitleFontUsage {
     analyze_ass_text_with_options(text, SubtitleAnalyzeOptions::default())
 }
@@ -210,10 +211,6 @@ pub fn analyze_ass_text_with_options(
     usage
 }
 
-pub fn analyze_subtitle_fonts(path: &Path) -> Result<SubtitleFontUsage> {
-    analyze_subtitle_fonts_with_options(path, SubtitleAnalyzeOptions::default())
-}
-
 pub fn analyze_subtitle_fonts_with_options(
     path: &Path,
     options: SubtitleAnalyzeOptions,
@@ -222,6 +219,7 @@ pub fn analyze_subtitle_fonts_with_options(
     Ok(analyze_ass_text_with_options(&text, options))
 }
 
+#[cfg(test)]
 pub fn analyze_subtitle_font_report(paths: &[PathBuf]) -> Result<SubtitleFontReport> {
     analyze_subtitle_font_report_with_options(paths, SubtitleAnalyzeOptions::default())
 }

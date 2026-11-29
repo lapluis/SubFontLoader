@@ -88,13 +88,6 @@ pub fn analyze_font_data(path: PathBuf, data: &[u8]) -> Result<FontFileAnalysis>
     Ok(FontFileAnalysis { path, faces })
 }
 
-pub fn analyze_font_files(paths: &[PathBuf]) -> Result<Vec<FontFileAnalysis>> {
-    paths
-        .iter()
-        .map(|path| analyze_font_file(path))
-        .collect::<Result<Vec<_>>>()
-}
-
 pub fn format_font_revision(revision: u32) -> String {
     if revision == 0 {
         return "v0".to_owned();

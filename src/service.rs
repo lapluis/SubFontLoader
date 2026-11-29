@@ -177,25 +177,6 @@ pub fn ensure_index_ready(font_root: &Path, db_path: &Path) -> Result<()> {
     }
 }
 
-pub fn resolve_and_load_subtitles(
-    inputs: &[PathBuf],
-    font_root: &Path,
-    db_path: &Path,
-    avoid_system_fonts: bool,
-    session: &mut FontSession,
-) -> Result<SubtitleLoadOutcome> {
-    resolve_and_load_subtitles_with_options(
-        inputs,
-        font_root,
-        db_path,
-        SubtitleResolveOptions {
-            avoid_system_fonts,
-            ..SubtitleResolveOptions::default()
-        },
-        session,
-    )
-}
-
 pub fn resolve_and_load_subtitles_with_options(
     inputs: &[PathBuf],
     font_root: &Path,
