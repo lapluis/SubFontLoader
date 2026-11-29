@@ -1,6 +1,6 @@
-# Sub Font Loader
+# SubFontLoader
 
-Sub Font Loader is a Windows-only native GUI application written in Rust for managing fonts required by ASS/SSA subtitles. It parses subtitle files (including archives) to determine required font families, indexes local font libraries in an embedded `redb` database, and temporarily registers only the needed font files with Windows GDI so players, muxers, and renderers can use them without permanently installing them.
+SubFontLoader is a Windows-only native GUI application written in Rust for managing fonts required by ASS/SSA subtitles. It parses subtitle files (including archives) to determine required font families, indexes local font libraries in an embedded `redb` database, and temporarily registers only the needed font files with Windows GDI so players, muxers, and renderers can use them without permanently installing them.
 
 ## Contents
 
@@ -35,12 +35,12 @@ Sub Font Loader is a Windows-only native GUI application written in Rust for man
 Build the release executable:
 
 ```powershell
-git clone https://github.com/lapluis/sub_font_loader.git
-cd sub_font_loader
+git clone https://github.com/lapluis/SubFontLoader.git
+cd SubFontLoader
 cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-The compiled executable is written to `target\x86_64-pc-windows-msvc\release\sub_font_loader.exe`.
+The compiled executable is written to `target\x86_64-pc-windows-msvc\release\SubFontLoader.exe`.
 
 Run directly during development:
 
@@ -51,7 +51,7 @@ cargo run -- .\subs
 
 ## Usage
 
-`sub_font_loader.exe` stores `sub_font_loader.toml` and `font_index.redb` next to the executable.
+`SubFontLoader.exe` stores `SubFontLoader.toml` and `font_index.redb` next to the executable.
 
 Key behaviors:
 
@@ -64,7 +64,7 @@ Key behaviors:
 
 ## Configuration
 
-`sub_font_loader.toml`:
+`SubFontLoader.toml`:
 
 ```toml
 font_root = ""

@@ -423,7 +423,7 @@ mod tests {
     fn test_state() -> AppState {
         AppState::new(
             GuiConfig::default(),
-            PathBuf::from("sub_font_loader.toml"),
+            PathBuf::from("SubFontLoader.toml"),
             Path::new("D:\\App"),
         )
     }
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(state.window_title(), commands::APP_TITLE);
 
         state.is_busy = true;
-        assert_eq!(state.window_title(), "Sub Font Loader — Working...");
+        assert_eq!(state.window_title(), "SubFontLoader — Working...");
     }
 
     #[test]

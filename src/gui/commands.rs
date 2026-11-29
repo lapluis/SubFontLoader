@@ -1,5 +1,5 @@
-pub const APP_TITLE: &str = "Sub Font Loader";
-pub const CONFIG_FILE_NAME: &str = "sub_font_loader.toml";
+pub const APP_TITLE: &str = "SubFontLoader";
+pub const CONFIG_FILE_NAME: &str = "SubFontLoader.toml";
 pub const INDEX_FILE_NAME: &str = "font_index.redb";
 
 pub const LBL_FONT_LIBRARY: &str = "Font Library:";

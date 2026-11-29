@@ -66,7 +66,7 @@ pub fn run() -> Result<()> {
 }
 
 pub fn show_startup_error(message: &str) {
-    let text = format!("Sub Font Loader failed to start:\r\n\r\n{message}");
+    let text = format!("SubFontLoader failed to start:\r\n\r\n{message}");
     let _ = w::HWND::NULL.MessageBox(&text, commands::APP_TITLE, co::MB::OK | co::MB::ICONERROR);
 }
 

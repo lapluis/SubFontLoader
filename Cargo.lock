@@ -3,6 +3,29 @@
 version = 4
 
 [[package]]
+name = "SubFontLoader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "csv",
+ "encoding_rs",
+ "redb",
+ "serde",
+ "serde_json",
+ "sevenz-rust2",
+ "tempfile",
+ "toml",
+ "ttf-parser",
+ "unicode-normalization",
+ "unrar-ng",
+ "walkdir",
+ "windows-sys",
+ "winsafe",
+ "zip",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -499,29 +522,6 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
-
-[[package]]
-name = "sub_font_loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bincode",
- "csv",
- "encoding_rs",
- "redb",
- "serde",
- "serde_json",
- "sevenz-rust2",
- "tempfile",
- "toml",
- "ttf-parser",
- "unicode-normalization",
- "unrar-ng",
- "walkdir",
- "windows-sys",
- "winsafe",
- "zip",
-]
 
 [[package]]
 name = "syn"

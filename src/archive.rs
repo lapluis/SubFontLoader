@@ -171,7 +171,7 @@ pub fn detect_archive_type(path: &Path) -> Result<ArchiveType> {
 pub fn extract_archive_to_temp(archive: &Path) -> Result<TempDir> {
     let archive_type = detect_archive_type(archive)?;
     let temp_dir = Builder::new()
-        .prefix("sub-font-loader-")
+        .prefix("SubFontLoader-")
         .tempdir()
         .context("failed to create temporary extraction directory")?;
 

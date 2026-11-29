@@ -1,6 +1,6 @@
 # Architecture & Module Structure
 
-This document describes the layered architecture, module boundaries, and core runtime workflows of **Sub Font Loader**.
+This document describes the layered architecture, module boundaries, and core runtime workflows of **SubFontLoader**.
 
 ## Layered Dependency Graph
 
@@ -9,7 +9,7 @@ The crate follows a four-layer, unidirectional dependency structure so domain lo
 ```mermaid
 flowchart TD
     subgraph Presentation["Presentation Layer"]
-        BIN_GUI["main.rs (sub_font_loader.exe)"]
+        BIN_GUI["main.rs (SubFontLoader.exe)"]
         GUI["gui\napp · layout · dialogs · state · view_model · worker · config · commands"]
     end
 
@@ -45,7 +45,7 @@ flowchart TD
 
 ## GUI Drag-and-Drop Loading Flow
 
-When files are dropped onto `sub_font_loader.exe` (or selected via the Load buttons), inputs are classified in `discover::classify_dropped_inputs` and routed through `service`:
+When files are dropped onto `SubFontLoader.exe` (or selected via the Load buttons), inputs are classified in `discover::classify_dropped_inputs` and routed through `service`:
 
 ```mermaid
 flowchart LR
@@ -65,7 +65,7 @@ flowchart LR
 ```text
 src/
 ├── lib.rs                  # Public crate facade
-├── main.rs                 # Native Windows GUI launcher (`sub_font_loader.exe`)
+├── main.rs                 # Native Windows GUI launcher (`SubFontLoader.exe`)
 ├── archive.rs              # Safe ZIP/7z/RAR extraction with path-traversal checks and size budgets
 ├── discover.rs             # Directory/archive input prep, font/subtitle discovery, drop classification
 ├── service.rs              # Cross-module indexing, subtitle resolution, and direct font loading workflows
@@ -116,7 +116,7 @@ src/
 | **Domain** | `subtitle` | Subtitle encoding detection, ASS/SSA section parsing, and style/override-tag (`\fn`, `\r`, `\t(...)`) font usage analysis. |
 | **Domain** | `font_loader` | Win32 GDI registration, `WM_FONTCHANGE` broadcast, `EnumFontFamiliesExW` enumeration, and `FontSession` lifecycle with `Drop` cleanup. |
 | **Application** | `service` | Application workflows: startup index check, incremental/full index updates, subtitle font resolution & loading, and direct font/archive loading. |
-| **Presentation** | `main.rs` / `gui` | Native WinSafe GUI and executable launcher (`sub_font_loader.exe`). |
+| **Presentation** | `main.rs` / `gui` | Native WinSafe GUI and executable launcher (`SubFontLoader.exe`). |
 
 ## Key Design Decisions
 

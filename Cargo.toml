@@ -1,9 +1,17 @@
 [package]
-name = "sub_font_loader"
+name = "SubFontLoader"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
+
+[lib]
+name = "sub_font_loader"
+path = "src/lib.rs"
+
+[[bin]]
+name = "SubFontLoader"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.102"
