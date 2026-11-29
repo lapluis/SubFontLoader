@@ -1,7 +1,12 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
+    fmt, fs,
     path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +24,21 @@ use super::schema::{
 
 pub struct FontIndex {
     pub(super) db: Database,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexCancelledError;
+
+impl fmt::Display for IndexCancelledError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("index operation cancelled")
+    }
+}
+
+impl std::error::Error for IndexCancelledError {}
+
+pub fn is_index_cancelled(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<IndexCancelledError>().is_some()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -92,14 +112,23 @@ impl FontIndex {
         self.scan_root_with_progress(root, |_| {})
     }
 
-    pub fn scan_root_with_progress<F>(
+    pub fn scan_root_with_progress<F>(&mut self, root: &Path, on_progress: F) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
+        self.scan_root_with_cancel(root, on_progress, &AtomicBool::new(false))
+    }
+
+    pub fn scan_root_with_cancel<F>(
         &mut self,
         root: &Path,
         mut on_progress: F,
+        cancel: &AtomicBool,
     ) -> Result<ScanSummary>
     where
         F: FnMut(IndexProgress),
     {
+        check_cancelled(cancel)?;
         let root_path = canonicalize_font_root(root)?;
         let mut summary = ScanSummary {
             root: root_path.clone(),
@@ -107,6 +136,7 @@ impl FontIndex {
         };
 
         let font_paths = discover_font_paths(&root_path, &mut summary)?;
+        check_cancelled(cancel)?;
         let total_files = font_paths.len();
         summary.scanned_files = total_files;
         on_progress(IndexProgress {
@@ -114,18 +144,13 @@ impl FontIndex {
             total_files,
         });
 
-        let mut forward_records = BTreeMap::new();
-        for (idx, font_path) in font_paths.into_iter().enumerate() {
-            if let Some(record) = analyze_index_record(&font_path.path, &mut summary)? {
-                summary.indexed_files += 1;
-                forward_records.insert(font_path.relative_path, record);
-            }
-            on_progress(IndexProgress {
-                processed_files: idx + 1,
-                total_files,
-            });
-        }
+        let (forward_records, failed_files, warnings) =
+            parallel_analyze_fonts(&font_paths, cancel, &mut on_progress)?;
+        summary.indexed_files = forward_records.len();
+        summary.failed_files += failed_files;
+        summary.warnings.extend(warnings);
 
+        check_cancelled(cancel)?;
         let meta = build_meta_record(
             &root_path,
             unix_timestamp_now(),
@@ -148,7 +173,19 @@ impl FontIndex {
     where
         F: FnMut(IndexProgress),
     {
-        let summary = self.scan_root_with_progress(root, on_progress)?;
+        self.rebuild_root_with_cancel(root, on_progress, &AtomicBool::new(false))
+    }
+
+    pub fn rebuild_root_with_cancel<F>(
+        &mut self,
+        root: &Path,
+        on_progress: F,
+        cancel: &AtomicBool,
+    ) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
+        let summary = self.scan_root_with_cancel(root, on_progress, cancel)?;
         self.set_active_font_root(&summary.root)?;
         Ok(summary)
     }
@@ -161,19 +198,32 @@ impl FontIndex {
     pub fn update_bound_root_with_progress<F>(
         &mut self,
         root: &Path,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<ScanSummary>
     where
         F: FnMut(IndexProgress),
     {
+        self.update_bound_root_with_cancel(root, on_progress, &AtomicBool::new(false))
+    }
+
+    pub fn update_bound_root_with_cancel<F>(
+        &mut self,
+        root: &Path,
+        mut on_progress: F,
+        cancel: &AtomicBool,
+    ) -> Result<ScanSummary>
+    where
+        F: FnMut(IndexProgress),
+    {
+        check_cancelled(cancel)?;
         let root_path = canonicalize_font_root(root)?;
         let Some(meta) = self.read_meta_record()? else {
-            return self.rebuild_root_with_progress(&root_path, on_progress);
+            return self.rebuild_root_with_cancel(&root_path, on_progress, cancel);
         };
 
         let root_text = path_to_db_text(&root_path);
         if meta.schema_version != SCHEMA_VERSION || !paths_equal_text(&meta.root_path, &root_text) {
-            return self.rebuild_root_with_progress(&root_path, on_progress);
+            return self.rebuild_root_with_cancel(&root_path, on_progress, cancel);
         }
 
         let mut summary = ScanSummary {
@@ -181,6 +231,7 @@ impl FontIndex {
             ..ScanSummary::default()
         };
         let font_paths = discover_font_paths(&root_path, &mut summary)?;
+        check_cancelled(cancel)?;
         let total_files = font_paths.len();
         summary.scanned_files = total_files;
         on_progress(IndexProgress {
@@ -210,6 +261,7 @@ impl FontIndex {
             }
 
             for (idx, font_path) in font_paths.into_iter().enumerate() {
+                check_cancelled(cancel)?;
                 let existed = remaining_paths.remove(&font_path.relative_path);
 
                 match fs::metadata(&font_path.path) {
@@ -299,6 +351,7 @@ impl FontIndex {
             }
         }
 
+        check_cancelled(cancel)?;
         summary.unavailable_files = removals.len();
         let records_changed = !upserts.is_empty()
             || !removals.is_empty()
@@ -694,19 +747,24 @@ fn discover_font_paths(root: &Path, summary: &mut ScanSummary) -> Result<Vec<Dis
     Ok(font_paths)
 }
 
-fn analyze_index_record(
-    path: &Path,
-    summary: &mut ScanSummary,
-) -> Result<Option<FontFileIndexRecord>> {
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IndexCancelledError.into());
+    }
+    Ok(())
+}
+
+fn analyze_single_font(path: &Path) -> (Option<FontFileIndexRecord>, Option<String>) {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
-            summary.failed_files += 1;
-            summary.warnings.push(format!(
-                "failed to read metadata for {}: {error}",
-                path.display()
-            ));
-            return Ok(None);
+            return (
+                None,
+                Some(format!(
+                    "failed to read metadata for {}: {error}",
+                    path.display()
+                )),
+            );
         }
     };
 
@@ -724,21 +782,125 @@ fn analyze_index_record(
     let analysis = match analyze_font_file(path) {
         Ok(analysis) => analysis,
         Err(error) => {
-            summary.failed_files += 1;
-            summary
-                .warnings
-                .push(format!("failed to analyze {}: {error:#}", path.display()));
-            return Ok(None);
+            return (
+                None,
+                Some(format!("failed to analyze {}: {error:#}", path.display())),
+            );
         }
     };
 
-    Ok(Some(FontFileIndexRecord {
-        file_size,
-        modified_at,
-        extension,
-        faces: collect_face_records(&analysis),
-        names: collect_name_records(&analysis),
-    }))
+    (
+        Some(FontFileIndexRecord {
+            file_size,
+            modified_at,
+            extension,
+            faces: collect_face_records(&analysis),
+            names: collect_name_records(&analysis),
+        }),
+        None,
+    )
+}
+
+fn parallel_analyze_fonts<F>(
+    font_paths: &[DiscoveredFontPath],
+    cancel: &AtomicBool,
+    on_progress: &mut F,
+) -> Result<(BTreeMap<String, FontFileIndexRecord>, usize, Vec<String>)>
+where
+    F: FnMut(IndexProgress),
+{
+    let total_files = font_paths.len();
+    if total_files == 0 {
+        return Ok((BTreeMap::new(), 0, Vec::new()));
+    }
+
+    let worker_count = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(total_files);
+
+    let mut records = BTreeMap::new();
+    let mut failed_files = 0usize;
+    let mut warnings = Vec::new();
+
+    if worker_count <= 1 {
+        for (idx, font_path) in font_paths.iter().enumerate() {
+            check_cancelled(cancel)?;
+            let (record, warning) = analyze_single_font(&font_path.path);
+            if let Some(rec) = record {
+                records.insert(font_path.relative_path.clone(), rec);
+            } else {
+                failed_files += 1;
+                if let Some(w) = warning {
+                    warnings.push(w);
+                }
+            }
+            on_progress(IndexProgress {
+                processed_files: idx + 1,
+                total_files,
+            });
+        }
+        return Ok((records, failed_files, warnings));
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(usize, Option<FontFileIndexRecord>, Option<String>)>();
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let worker_tx = tx.clone();
+            let next_idx_ref = &next_idx;
+            scope.spawn(move || {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_files {
+                        break;
+                    }
+                    let (record, warning) = analyze_single_font(&font_paths[idx].path);
+                    if worker_tx.send((idx, record, warning)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        for (processed, (idx, record, warning)) in rx.into_iter().enumerate() {
+            if let Some(rec) = record {
+                records.insert(font_paths[idx].relative_path.clone(), rec);
+            } else {
+                failed_files += 1;
+                if let Some(w) = warning {
+                    warnings.push(w);
+                }
+            }
+            on_progress(IndexProgress {
+                processed_files: processed + 1,
+                total_files,
+            });
+        }
+    });
+
+    check_cancelled(cancel)?;
+    Ok((records, failed_files, warnings))
+}
+
+fn analyze_index_record(
+    path: &Path,
+    summary: &mut ScanSummary,
+) -> Result<Option<FontFileIndexRecord>> {
+    let (record, warning) = analyze_single_font(path);
+    if record.is_none() {
+        summary.failed_files += 1;
+        if let Some(w) = warning {
+            summary.warnings.push(w);
+        }
+    }
+    Ok(record)
 }
 
 fn relative_path_text(root: &Path, path: &Path) -> Result<String> {
@@ -1004,6 +1166,86 @@ mod tests {
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].relative_path, "kept.ttf");
         assert!(index.query_name("Gone Only")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_root_with_cancel_aborts_without_overwriting_existing_index() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+        fs::write(font_root.join("new.ttf"), b"not a font")?;
+
+        let root_path = canonicalize_font_root(&font_root)?;
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            "kept.ttf".to_owned(),
+            FontFileIndexRecord {
+                file_size: 1,
+                modified_at: 1,
+                extension: FontExtension::Ttf,
+                faces: Vec::new(),
+                names: vec![sample_name("Kept Family")],
+            },
+        );
+        let meta = build_meta_record(&root_path, 99, existing.len() as u64);
+        let mut index = FontIndex::open(&db_path)?;
+        index.write_rebuilt_index(&meta, &existing)?;
+
+        let cancel = AtomicBool::new(true);
+        let err = index
+            .rebuild_root_with_cancel(&font_root, |_| {}, &cancel)
+            .expect_err("pre-cancelled rebuild should fail");
+        assert!(is_index_cancelled(&err));
+
+        let stored = index.read_forward_records()?;
+        assert_eq!(stored.len(), 1);
+        assert!(stored.contains_key("kept.ttf"));
+        assert_eq!(index.read_meta_record()?.expect("meta").scanned_at, 99);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_scan_indexes_multiple_files_and_reports_progress() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let font_root = temp_dir.path().join("fonts");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&font_root)?;
+
+        // Mix invalid files (fast deterministic error reporting) and, if available, a real system font.
+        for i in 0..4 {
+            fs::write(font_root.join(format!("bad_{i}.ttf")), b"invalid")?;
+        }
+        let system_font = std::env::var_os("WINDIR")
+            .map(|w| PathBuf::from(w).join("Fonts").join("arial.ttf"))
+            .unwrap_or_default();
+        let has_real_font = system_font.is_file();
+        if has_real_font {
+            fs::copy(&system_font, font_root.join("arial_1.ttf"))?;
+            fs::copy(&system_font, font_root.join("arial_2.ttf"))?;
+        }
+
+        let expected_total = if has_real_font { 6 } else { 4 };
+        let expected_indexed = if has_real_font { 2 } else { 0 };
+
+        let mut index = FontIndex::open(&db_path)?;
+        let cancel = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let summary = index.rebuild_root_with_cancel(
+            &font_root,
+            |progress| events.push((progress.processed_files, progress.total_files)),
+            &cancel,
+        )?;
+
+        assert_eq!(summary.scanned_files, expected_total);
+        assert_eq!(summary.indexed_files, expected_indexed);
+        assert_eq!(summary.failed_files, 4);
+        assert_eq!(events.first().copied(), Some((0, expected_total)));
+        assert_eq!(
+            events.last().copied(),
+            Some((expected_total, expected_total))
+        );
         Ok(())
     }
 }

@@ -12,6 +12,6 @@ pub use schema::{
     SCHEMA_VERSION,
 };
 pub use store::{
-    FontIndex, FontIndexInspection, IndexProgress, ScanSummary, canonicalize_font_root,
-    inspect_existing_index,
+    FontIndex, FontIndexInspection, IndexCancelledError, IndexProgress, ScanSummary,
+    canonicalize_font_root, inspect_existing_index, is_index_cancelled,
 };

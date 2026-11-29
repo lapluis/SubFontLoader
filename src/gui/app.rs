@@ -1,7 +1,10 @@
 use std::{
     env,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -96,6 +99,7 @@ struct MainWindow {
     result_list: gui::ListView,
     result_edit: gui::Edit,
     status_bar: gui::StatusBar,
+    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 impl MainWindow {
@@ -318,6 +322,7 @@ impl MainWindow {
             result_list,
             result_edit,
             status_bar,
+            active_cancel: Arc::new(Mutex::new(None)),
         };
 
         app.events(state, startup_inputs);
@@ -338,6 +343,14 @@ impl MainWindow {
         self.wnd.on().wm_size(move |params| {
             if params.request != co::SIZE_R::MINIMIZED {
                 let _ = app.result_list.cols().get(3).set_width_to_fill();
+            }
+            Ok(())
+        });
+
+        let app = self.clone();
+        self.wnd.on().wm_destroy(move || {
+            if let Some(cancel) = app.active_cancel.lock().unwrap().as_ref() {
+                cancel.store(true, Ordering::Relaxed);
             }
             Ok(())
         });
@@ -833,31 +846,38 @@ impl MainWindow {
         let progress_dispatcher = self.wnd.clone();
         let progress_app = self.clone();
         let progress_state = Arc::clone(&state);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.active_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
 
         thread::spawn(move || {
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker::run_task_with_progress(task, |progress| {
-                    let is_boundary = progress.processed_files == 0
-                        || progress.processed_files == progress.total_files;
-                    if !is_boundary && last_emit.elapsed() < Duration::from_millis(50) {
-                        return;
-                    }
-                    last_emit = Instant::now();
-
-                    let app_for_ui = progress_app.clone();
-                    let state_for_ui = Arc::clone(&progress_state);
-                    progress_dispatcher.run_ui_thread(move || {
-                        let mut state = state_for_ui.lock().unwrap();
-                        if state.is_busy
-                            && let Some(next_status) = state.index_status.with_progress(progress)
-                        {
-                            state.index_status = next_status;
-                            app_for_ui.update_ui(&mut state);
+                worker::run_task_with_progress_and_cancel(
+                    task,
+                    |progress| {
+                        let is_boundary = progress.processed_files == 0
+                            || progress.processed_files == progress.total_files;
+                        if !is_boundary && last_emit.elapsed() < Duration::from_millis(50) {
+                            return;
                         }
-                        Ok(())
-                    });
-                })
+                        last_emit = Instant::now();
+
+                        let app_for_ui = progress_app.clone();
+                        let state_for_ui = Arc::clone(&progress_state);
+                        progress_dispatcher.run_ui_thread(move || {
+                            let mut state = state_for_ui.lock().unwrap();
+                            if state.is_busy
+                                && let Some(next_status) =
+                                    state.index_status.with_progress(progress)
+                            {
+                                state.index_status = next_status;
+                                app_for_ui.update_ui(&mut state);
+                            }
+                            Ok(())
+                        });
+                    },
+                    cancel,
+                )
             }))
             .unwrap_or_else(|payload| {
                 GuiEvent::Error(format!(
@@ -879,6 +899,7 @@ impl MainWindow {
         event: GuiEvent,
         startup_inputs: Option<Vec<PathBuf>>,
     ) -> w::AnyResult<()> {
+        *self.active_cancel.lock().unwrap() = None;
         let mut auto_load = None;
 
         {
@@ -993,6 +1014,17 @@ impl MainWindow {
                     state.load_status = LoadStatus::UnloadFailed(message.clone());
                     state.last_notice = Some((RowKind::Failed, message.clone()));
                     let _ = self.set_report_text(&format!("Failed to unload fonts: {message}"));
+                }
+                GuiEvent::Cancelled => {
+                    if matches!(
+                        state.index_status,
+                        IndexStatus::Building { .. } | IndexStatus::Updating { .. }
+                    ) {
+                        state.index_status =
+                            IndexStatus::Failed("Index operation cancelled".to_owned());
+                    }
+                    state.last_notice =
+                        Some((RowKind::Info, "Index operation cancelled".to_owned()));
                 }
                 GuiEvent::Error(error) => {
                     if matches!(

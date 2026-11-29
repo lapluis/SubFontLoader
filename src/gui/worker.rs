@@ -1,9 +1,12 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use anyhow::Result;
 
 use crate::{
-    font::index::{FontIndex, FontIndexInspection, IndexProgress, ScanSummary},
+    font::index::{FontIndex, FontIndexInspection, IndexProgress, ScanSummary, is_index_cancelled},
     font_loader::FontSession,
     service::{self, SubtitleResolveOptions},
 };
@@ -78,6 +81,7 @@ pub enum GuiEvent {
         session: FontSession,
         error: String,
     },
+    Cancelled,
     Error(String),
 }
 
@@ -86,7 +90,19 @@ pub fn run_task(task: GuiTask) -> GuiEvent {
     run_task_with_progress(task, |_| {})
 }
 
+#[cfg(test)]
 pub fn run_task_with_progress<F>(task: GuiTask, on_progress: F) -> GuiEvent
+where
+    F: FnMut(IndexProgress),
+{
+    run_task_with_progress_and_cancel(task, on_progress, Arc::new(AtomicBool::new(false)))
+}
+
+pub fn run_task_with_progress_and_cancel<F>(
+    task: GuiTask,
+    on_progress: F,
+    cancel: Arc<AtomicBool>,
+) -> GuiEvent
 where
     F: FnMut(IndexProgress),
 {
@@ -98,8 +114,9 @@ where
             | GuiTask::SwitchFontRoot { .. }
     );
 
-    match run_task_inner(task, on_progress) {
+    match run_task_inner(task, on_progress, &cancel) {
         Ok(event) => event,
+        Err(error) if is_index_cancelled(&error) => GuiEvent::Cancelled,
         Err(error) if is_index_task => GuiEvent::IndexFailed {
             error: format!("{error:#}"),
         },
@@ -107,13 +124,18 @@ where
     }
 }
 
-fn run_task_inner<F>(task: GuiTask, on_progress: F) -> Result<GuiEvent>
+fn run_task_inner<F>(task: GuiTask, on_progress: F, cancel: &AtomicBool) -> Result<GuiEvent>
 where
     F: FnMut(IndexProgress),
 {
     match task {
         GuiTask::EnsureIndexOnStartup { font_root, db_path } => {
-            match service::ensure_index_on_startup(&font_root, &db_path, on_progress)? {
+            match service::ensure_index_on_startup_with_cancel(
+                &font_root,
+                &db_path,
+                on_progress,
+                cancel,
+            )? {
                 FontIndexInspection::Ready(summary) => Ok(GuiEvent::IndexReady { summary }),
                 inspection => Ok(GuiEvent::IndexUnavailable { inspection }),
             }
@@ -125,7 +147,12 @@ where
             }
         }
         GuiTask::UpdateIndex { font_root, db_path } => {
-            let summary = service::update_or_rebuild_index(&font_root, &db_path, on_progress)?;
+            let summary = service::update_or_rebuild_index_with_cancel(
+                &font_root,
+                &db_path,
+                on_progress,
+                cancel,
+            )?;
             Ok(GuiEvent::IndexReady { summary })
         }
         GuiTask::SwitchFontRoot {
@@ -141,7 +168,7 @@ where
             let unloaded_count = loaded_before.saturating_sub(old_session.loaded_count());
 
             let mut index = FontIndex::open(&db_path)?;
-            let summary = index.rebuild_root_with_progress(&font_root, on_progress)?;
+            let summary = index.rebuild_root_with_cancel(&font_root, on_progress, cancel)?;
             Ok(GuiEvent::FontRootSwitched {
                 summary,
                 session: old_session,

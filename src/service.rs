@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
     time::UNIX_EPOCH,
 };
 
@@ -124,6 +125,18 @@ pub fn ensure_index_on_startup<F>(
 where
     F: FnMut(IndexProgress),
 {
+    ensure_index_on_startup_with_cancel(font_root, db_path, on_progress, &AtomicBool::new(false))
+}
+
+pub fn ensure_index_on_startup_with_cancel<F>(
+    font_root: &Path,
+    db_path: &Path,
+    on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<FontIndexInspection>
+where
+    F: FnMut(IndexProgress),
+{
     let font_root = canonicalize_font_root(font_root)?;
 
     if let FontIndexInspection::OutdatedSchema { schema_version } =
@@ -134,7 +147,7 @@ where
 
     let mut index = FontIndex::open(db_path)?;
     index
-        .update_bound_root_with_progress(&font_root, on_progress)
+        .update_bound_root_with_cancel(&font_root, on_progress, cancel)
         .map(FontIndexInspection::Ready)
 }
 
@@ -146,14 +159,26 @@ pub fn update_or_rebuild_index<F>(
 where
     F: FnMut(IndexProgress),
 {
+    update_or_rebuild_index_with_cancel(font_root, db_path, on_progress, &AtomicBool::new(false))
+}
+
+pub fn update_or_rebuild_index_with_cancel<F>(
+    font_root: &Path,
+    db_path: &Path,
+    on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<ScanSummary>
+where
+    F: FnMut(IndexProgress),
+{
     let mut index = FontIndex::open(db_path)?;
     let font_root = canonicalize_font_root(font_root)?;
 
     match index.active_font_root()? {
         Some(active_root) if discover::paths_equal(&active_root, &font_root) => {
-            index.update_bound_root_with_progress(&font_root, on_progress)
+            index.update_bound_root_with_cancel(&font_root, on_progress, cancel)
         }
-        _ => index.rebuild_root_with_progress(&font_root, on_progress),
+        _ => index.rebuild_root_with_cancel(&font_root, on_progress, cancel),
     }
 }
 
