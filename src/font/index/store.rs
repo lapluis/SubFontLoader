@@ -608,7 +608,7 @@ pub fn inspect_existing_index(db_path: &Path, root: &Path) -> Result<FontIndexIn
 
     Ok(FontIndexInspection::Ready(summary_from_meta_for_root(
         &meta, root_path,
-    )?))
+    )))
 }
 
 pub fn canonicalize_font_root(root: &Path) -> Result<PathBuf> {
@@ -666,21 +666,14 @@ fn initialize_store(db: &Database) -> Result<()> {
         .context("failed to commit redb font index initialization transaction")
 }
 
-fn summary_from_meta_for_root(meta: &MetaRecord, root_path: PathBuf) -> Result<ScanSummary> {
+fn summary_from_meta_for_root(meta: &MetaRecord, root_path: PathBuf) -> ScanSummary {
     let total_font_files = usize::try_from(meta.total_font_files).unwrap_or(usize::MAX);
-    let mut summary = ScanSummary {
-        root: root_path.clone(),
+    ScanSummary {
+        root: root_path,
+        scanned_files: total_font_files,
         indexed_files: total_font_files,
         ..ScanSummary::default()
-    };
-    let font_paths = discover_font_paths(&root_path, &mut summary)?;
-    summary.scanned_files = font_paths.len();
-
-    if summary.indexed_files > summary.scanned_files {
-        summary.unavailable_files = summary.indexed_files - summary.scanned_files;
     }
-
-    Ok(summary)
 }
 
 fn discover_font_paths(root: &Path, summary: &mut ScanSummary) -> Result<Vec<DiscoveredFontPath>> {
