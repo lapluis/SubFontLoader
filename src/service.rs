@@ -14,7 +14,7 @@ use crate::{
         glyphs::{FaceGlyphCheck, GlyphCoverageChecker},
         index::{
             FontIndex, FontIndexInspection, FontMatch, FontSpecRequest, IndexProgress,
-            ResolveReport, ResolvedFont, ScanSummary, canonicalize_font_root,
+            IndexQuerySession, ResolveReport, ResolvedFont, ScanSummary, canonicalize_font_root,
             inspect_existing_index, normalize_font_name,
         },
         style_match::StyleMatchQuality,
@@ -88,7 +88,7 @@ pub struct SubtitleLoadOutcome {
 }
 
 struct CombinedStyleLookup<'a> {
-    index: &'a FontIndex,
+    query: &'a IndexQuerySession,
     system_lib: Option<&'a SystemFontLibrary>,
 }
 
@@ -106,7 +106,7 @@ impl RealStyleLookup for CombinedStyleLookup<'_> {
                 return true;
             }
         }
-        self.index
+        self.query
             .family_has_real_style(base_family, need_bold, need_italic)
             .unwrap_or(false)
     }
@@ -208,6 +208,7 @@ pub fn resolve_and_load_subtitles_with_options(
         .collect::<Vec<_>>();
 
     let index = FontIndex::open(db_path)?;
+    let query_session = index.query_session()?;
     let system_lib = options
         .avoid_system_fonts
         .then(system_fonts::cached_system_font_library);
@@ -223,7 +224,12 @@ pub fn resolve_and_load_subtitles_with_options(
         });
     }
 
-    collect_subtitle_diagnostics(&font_report, &index, system_lib, &mut check_warnings);
+    collect_subtitle_diagnostics(
+        &font_report,
+        &query_session,
+        system_lib,
+        &mut check_warnings,
+    );
 
     let mut system_aliases_set = BTreeSet::<String>::new();
     let mut locally_loaded_names = HashSet::<String>::new();
@@ -236,7 +242,7 @@ pub fn resolve_and_load_subtitles_with_options(
     let mut glyph_targets = Vec::<(FontSpecRequest, PathBuf, u32, String)>::new();
 
     for spec in &font_report.required_specs {
-        let local_res = index.match_spec(spec)?;
+        let local_res = query_session.match_spec(spec)?;
 
         if let Some(sys_lib) = system_lib
             && let Some(sys_match) =
@@ -575,11 +581,11 @@ pub fn load_direct_font_archive(
 
 fn collect_subtitle_diagnostics(
     report: &subtitle::SubtitleFontReport,
-    index: &FontIndex,
+    query: &IndexQuerySession,
     system_lib: Option<&SystemFontLibrary>,
     out: &mut Vec<CheckWarning>,
 ) {
-    let lookup = CombinedStyleLookup { index, system_lib };
+    let lookup = CombinedStyleLookup { query, system_lib };
     let mut seen_global_compat = HashSet::<(String, String)>::new();
 
     for (sub_path, usage) in &report.files {

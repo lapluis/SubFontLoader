@@ -755,17 +755,13 @@ mod tests {
         assert_eq!(rows[1].location, "D:\\Fonts");
     }
 
-    fn font_match(path: &Path, matched_name: &str, name_kind: &str) -> FontMatch {
+    fn font_match(path: &Path, matched_name: &str, _name_kind: &str) -> FontMatch {
         FontMatch {
             requested_name: matched_name.to_owned(),
             matched_name: matched_name.to_owned(),
-            name_kind: name_kind.to_owned(),
             font_path: path.to_path_buf(),
             relative_path: path.display().to_string(),
             name_id: 0,
-            platform_id: 0,
-            encoding_id: 0,
-            language_id: 0,
             canonical_path: path.to_path_buf(),
             face_index: 0,
             weight_class: None,

@@ -4,7 +4,6 @@ mod names;
 pub mod style_match;
 pub mod system;
 
-pub(crate) use names::INDEX_NAME_IDS;
 pub use names::{
     FontAlias, FontFaceAnalysis, FontFileAnalysis, FontName, analyze_font_data, analyze_font_file,
     format_font_revision,

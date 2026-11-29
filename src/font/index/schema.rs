@@ -1,14 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
 use anyhow::{Context, Result};
-use redb::TableDefinition;
+use redb::{MultimapTableDefinition, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ttf_parser::name_id;
 
-use crate::font::{FontFileAnalysis, INDEX_NAME_IDS};
+use crate::font::FontFileAnalysis;
 
 use super::{
     query::normalize_font_name,
@@ -16,7 +16,7 @@ use super::{
 };
 
 /// Current redb index schema version.
-pub const SCHEMA_VERSION: u32 = 6;
+pub const SCHEMA_VERSION: u32 = 7;
 /// Key of the metadata record stored in [`META_TABLE`].
 pub(super) const META_KEY: &str = "state";
 pub(super) const REVERSE_NAME_IDS: &[u16] = &[
@@ -32,9 +32,9 @@ pub(super) const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new
 /// Redb table mapping relative font paths to [`FontFileIndexRecord`] values.
 pub(super) const FORWARD_INDEX_TABLE: TableDefinition<&str, &[u8]> =
     TableDefinition::new("forward_index");
-/// Redb table mapping normalized names to newline-separated relative paths.
-pub(super) const REVERSE_INDEX_TABLE: TableDefinition<&str, &str> =
-    TableDefinition::new("reverse_index");
+/// Redb multimap table mapping normalized names to relative font paths.
+pub(super) const REVERSE_INDEX_TABLE: MultimapTableDefinition<&str, &str> =
+    MultimapTableDefinition::new("reverse_index");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetaRecord {
@@ -47,16 +47,31 @@ pub struct MetaRecord {
     pub scanned_at: i64,
 
     pub total_font_files: u64,
-    pub ttf_count: u64,
-    pub otf_count: u64,
-    pub ttc_count: u64,
-    pub otc_count: u64,
+}
 
-    pub total_names: u64,
-    pub family_name_count: u64,
-    pub subfamily_name_count: u64,
-    pub full_name_count: u64,
-    pub postscript_name_count: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FontExtension {
+    Ttf,
+    Otf,
+    Ttc,
+    Otc,
+    Other,
+}
+
+impl FontExtension {
+    pub fn from_ext(ext: &str) -> Self {
+        if ext.eq_ignore_ascii_case("ttf") {
+            Self::Ttf
+        } else if ext.eq_ignore_ascii_case("otf") {
+            Self::Otf
+        } else if ext.eq_ignore_ascii_case("ttc") {
+            Self::Ttc
+        } else if ext.eq_ignore_ascii_case("otc") {
+            Self::Otc
+        } else {
+            Self::Other
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,8 +93,7 @@ pub struct FontFileIndexRecord {
     /// Unix timestamp in nanoseconds.
     pub modified_at: i64,
 
-    /// Lowercase extension without dot, for example "ttf", "otf", "ttc", or "otc".
-    pub extension: String,
+    pub extension: FontExtension,
 
     #[serde(default)]
     pub faces: Vec<FontFaceIndexRecord>,
@@ -87,20 +101,12 @@ pub struct FontFileIndexRecord {
     pub names: Vec<FontNameRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FontNameRecord {
     pub face_index: u32,
-
     pub name_id: u16,
-    pub platform_id: u16,
-    pub encoding_id: u16,
-    pub language_id: u16,
-
     pub name: String,
     pub name_norm: String,
-
-    pub weight_class: Option<u16>,
-    pub is_italic: bool,
 }
 
 pub(crate) fn is_family_name_id(name_id: u16) -> bool {
@@ -121,27 +127,15 @@ pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(value)
 }
 
-pub(super) fn encode_reverse_paths(paths: &BTreeSet<String>) -> String {
-    paths.iter().cloned().collect::<Vec<_>>().join("\n")
-}
-
-pub(super) fn decode_reverse_paths(value: &str) -> Vec<String> {
-    value
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
 pub(super) fn index_record_matches_file(
     record: &FontFileIndexRecord,
     file_size: u64,
     modified_at: i64,
-    extension: &str,
+    extension: FontExtension,
 ) -> bool {
     record.file_size == file_size
         && record.modified_at == modified_at
-        && record.extension.eq_ignore_ascii_case(extension)
+        && record.extension == extension
 }
 
 pub(super) fn collect_face_records(analysis: &FontFileAnalysis) -> Vec<FontFaceIndexRecord> {
@@ -172,12 +166,14 @@ pub(super) fn collect_face_records(analysis: &FontFileAnalysis) -> Vec<FontFaceI
 }
 
 pub(super) fn collect_name_records(analysis: &FontFileAnalysis) -> Vec<FontNameRecord> {
-    let mut seen = HashSet::new();
-    let mut names = Vec::new();
+    // Deduplicate across platform/encoding/language IDs by (face_index, name_id, name_norm),
+    // preferring Windows (3) > Unicode (0) > Macintosh (1).
+    let mut best_by_key: HashMap<(u32, u16, String), (u8, FontNameRecord)> = HashMap::new();
 
     for face in &analysis.faces {
         for name in &face.name_records {
-            if !INDEX_NAME_IDS.contains(&name.name_id) || !is_indexed_platform_id(name.platform_id)
+            if !REVERSE_NAME_IDS.contains(&name.name_id)
+                || !is_indexed_platform_id(name.platform_id)
             {
                 continue;
             }
@@ -187,43 +183,47 @@ pub(super) fn collect_name_records(analysis: &FontFileAnalysis) -> Vec<FontNameR
                 continue;
             }
 
-            let key = (
-                face.face_index,
-                name.name_id,
-                name.platform_id,
-                name.encoding_id,
-                name.language_id,
-                name_norm.clone(),
-            );
-            if !seen.insert(key) {
-                continue;
-            }
-
-            names.push(FontNameRecord {
+            let priority = platform_priority(name.platform_id);
+            let key = (face.face_index, name.name_id, name_norm.clone());
+            let record = FontNameRecord {
                 face_index: face.face_index,
                 name_id: name.name_id,
-                platform_id: name.platform_id,
-                encoding_id: name.encoding_id,
-                language_id: name.language_id,
                 name: name.value.clone(),
                 name_norm,
-                weight_class: face.weight_class,
-                is_italic: face.is_italic,
-            });
+            };
+
+            match best_by_key.get_mut(&key) {
+                Some((existing_prio, existing_rec)) => {
+                    if priority < *existing_prio {
+                        *existing_prio = priority;
+                        *existing_rec = record;
+                    }
+                }
+                None => {
+                    best_by_key.insert(key, (priority, record));
+                }
+            }
         }
     }
 
+    let mut names: Vec<FontNameRecord> = best_by_key.into_values().map(|(_, rec)| rec).collect();
     names.sort_by(|left, right| {
         left.face_index
             .cmp(&right.face_index)
             .then_with(|| left.name_id.cmp(&right.name_id))
             .then_with(|| left.name_norm.cmp(&right.name_norm))
             .then_with(|| left.name.cmp(&right.name))
-            .then_with(|| left.platform_id.cmp(&right.platform_id))
-            .then_with(|| left.encoding_id.cmp(&right.encoding_id))
-            .then_with(|| left.language_id.cmp(&right.language_id))
     });
     names
+}
+
+pub(super) fn reverse_index_keys(record: &FontFileIndexRecord) -> BTreeSet<String> {
+    record
+        .names
+        .iter()
+        .filter(|name| REVERSE_NAME_IDS.contains(&name.name_id))
+        .map(|name| name.name_norm.clone())
+        .collect()
 }
 
 pub(super) fn build_reverse_index_records(
@@ -232,95 +232,52 @@ pub(super) fn build_reverse_index_records(
     let mut reverse_records = BTreeMap::<String, BTreeSet<String>>::new();
 
     for (relative_path, record) in forward_records {
-        for name in &record.names {
-            if REVERSE_NAME_IDS.contains(&name.name_id) {
-                reverse_records
-                    .entry(name.name_norm.clone())
-                    .or_default()
-                    .insert(relative_path.clone());
-            }
+        for name_norm in reverse_index_keys(record) {
+            reverse_records
+                .entry(name_norm)
+                .or_default()
+                .insert(relative_path.clone());
         }
     }
 
     reverse_records
 }
 
-pub(super) fn build_meta_record<'a>(
+pub(super) fn build_meta_record(
     root_path: &Path,
     scanned_at: i64,
-    forward_records: impl IntoIterator<Item = (&'a String, &'a FontFileIndexRecord)>,
+    total_font_files: u64,
 ) -> MetaRecord {
-    let mut meta = build_empty_meta_record(root_path);
-    meta.scanned_at = scanned_at;
-
-    for (_, record) in forward_records {
-        meta.total_font_files += 1;
-        match record.extension.as_str() {
-            "ttf" => meta.ttf_count += 1,
-            "otf" => meta.otf_count += 1,
-            "ttc" => meta.ttc_count += 1,
-            "otc" => meta.otc_count += 1,
-            _ => {}
-        }
-
-        for name in &record.names {
-            meta.total_names += 1;
-            match name.name_id {
-                name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY | name_id::WWS_FAMILY => {
-                    meta.family_name_count += 1
-                }
-                name_id::SUBFAMILY | name_id::TYPOGRAPHIC_SUBFAMILY | name_id::WWS_SUBFAMILY => {
-                    meta.subfamily_name_count += 1
-                }
-                name_id::FULL_NAME => meta.full_name_count += 1,
-                name_id::POST_SCRIPT_NAME => meta.postscript_name_count += 1,
-                _ => {}
-            }
-        }
-    }
-
-    meta
-}
-
-pub(super) fn build_empty_meta_record(root_path: &Path) -> MetaRecord {
     MetaRecord {
         schema_version: SCHEMA_VERSION,
         root_path: path_to_db_text(root_path),
-        scanned_at: unix_timestamp_now(),
-        total_font_files: 0,
-        ttf_count: 0,
-        otf_count: 0,
-        ttc_count: 0,
-        otc_count: 0,
-        total_names: 0,
-        family_name_count: 0,
-        subfamily_name_count: 0,
-        full_name_count: 0,
-        postscript_name_count: 0,
+        scanned_at,
+        total_font_files,
     }
 }
 
-pub(super) fn name_kind(name_id: u16) -> &'static str {
-    match name_id {
-        name_id::FAMILY => "family_name",
-        name_id::SUBFAMILY => "subfamily_name",
-        name_id::FULL_NAME => "full_name",
-        name_id::POST_SCRIPT_NAME => "postscript_name",
-        name_id::TYPOGRAPHIC_FAMILY => "typographic_family_name",
-        name_id::TYPOGRAPHIC_SUBFAMILY => "typographic_subfamily_name",
-        name_id::WWS_FAMILY => "wws_family_name",
-        name_id::WWS_SUBFAMILY => "wws_subfamily_name",
-        _ => "name",
-    }
+pub(super) fn build_empty_meta_record(root_path: &Path) -> MetaRecord {
+    build_meta_record(root_path, unix_timestamp_now(), 0)
 }
 
 fn is_indexed_platform_id(platform_id: u16) -> bool {
     matches!(platform_id, 0 | 1 | 3)
 }
 
+fn platform_priority(platform_id: u16) -> u8 {
+    match platform_id {
+        3 => 0, // Windows
+        0 => 1, // Unicode
+        1 => 2, // Macintosh
+        _ => 3,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use crate::font::{FontFaceAnalysis, FontFileAnalysis, FontName};
 
     use super::*;
 
@@ -328,29 +285,18 @@ mod tests {
         FontFileIndexRecord {
             file_size: 1,
             modified_at: 1,
-            extension: "ttf".to_owned(),
+            extension: FontExtension::Ttf,
             faces: Vec::new(),
             names,
         }
     }
 
-    pub(super) fn sample_name(
-        value: &str,
-        name_id: u16,
-        weight_class: u16,
-        is_italic: bool,
-        face_index: u32,
-    ) -> FontNameRecord {
+    pub(super) fn sample_name(value: &str, name_id: u16, face_index: u32) -> FontNameRecord {
         FontNameRecord {
             face_index,
             name_id,
-            platform_id: 3,
-            encoding_id: 1,
-            language_id: 0x0409,
             name: value.to_owned(),
             name_norm: value.to_lowercase(),
-            weight_class: Some(weight_class),
-            is_italic,
         }
     }
 
@@ -359,18 +305,18 @@ mod tests {
         let mut records = BTreeMap::new();
         records.insert(
             "Family-Regular.ttf".to_owned(),
-            sample_record(vec![sample_name("Family", 1, 400, false, 0)]),
+            sample_record(vec![sample_name("Family", 1, 0)]),
         );
         records.insert(
             "Family-Bold.ttf".to_owned(),
             sample_record(vec![
-                sample_name("Family", 1, 700, false, 0),
-                sample_name("Family Regular", 4, 400, false, 0),
+                sample_name("Family", 1, 0),
+                sample_name("Family Regular", 4, 0),
             ]),
         );
         records.insert(
             "Family-Italic.ttf".to_owned(),
-            sample_record(vec![sample_name("Family", 1, 400, true, 0)]),
+            sample_record(vec![sample_name("Family", 1, 0)]),
         );
 
         let reverse = build_reverse_index_records(&records);
@@ -391,7 +337,7 @@ mod tests {
         let mut records = BTreeMap::new();
         records.insert(
             "Family-Regular.ttf".to_owned(),
-            sample_record(vec![sample_name("Regular", 2, 400, false, 0)]),
+            sample_record(vec![sample_name("Regular", 2, 0)]),
         );
         let reverse = build_reverse_index_records(&records);
 
@@ -404,8 +350,8 @@ mod tests {
         records.insert(
             "Family-Regular.ttf".to_owned(),
             sample_record(vec![
-                sample_name("Preferred Family", 16, 400, false, 0),
-                sample_name("WWS Family", 21, 400, false, 0),
+                sample_name("Preferred Family", 16, 0),
+                sample_name("WWS Family", 21, 0),
             ]),
         );
         let reverse = build_reverse_index_records(&records);
@@ -420,8 +366,8 @@ mod tests {
         records.insert(
             "Family-Regular.ttf".to_owned(),
             sample_record(vec![
-                sample_name("Preferred Regular", 17, 400, false, 0),
-                sample_name("WWS Regular", 22, 400, false, 0),
+                sample_name("Preferred Regular", 17, 0),
+                sample_name("WWS Regular", 22, 0),
             ]),
         );
         let reverse = build_reverse_index_records(&records);
@@ -431,62 +377,51 @@ mod tests {
     }
 
     #[test]
-    fn typographic_and_wws_name_ids_have_specific_labels() {
-        assert_eq!(name_kind(16), "typographic_family_name");
-        assert_eq!(name_kind(17), "typographic_subfamily_name");
-        assert_eq!(name_kind(21), "wws_family_name");
-        assert_eq!(name_kind(22), "wws_subfamily_name");
-    }
-
-    #[test]
-    fn reverse_paths_round_trip() {
-        let mut records = BTreeMap::new();
-        records.insert(
-            "Family-Regular.ttf".to_owned(),
-            sample_record(vec![
-                sample_name("Family", 1, 400, false, 7),
-                sample_name("Family", 1, 400, false, 8),
-            ]),
-        );
-
-        let reverse = build_reverse_index_records(&records);
-        let paths = reverse.get("family").expect("family name exists");
-        let encoded = encode_reverse_paths(paths);
-        let decoded = decode_reverse_paths(&encoded);
-
-        assert_eq!(decoded, vec!["Family-Regular.ttf".to_owned()]);
-    }
-
-    #[test]
-    fn meta_record_counts_otc_typographic_and_wws_names() {
-        let mut records = BTreeMap::new();
-        records.insert(
-            "Family.otc".to_owned(),
-            FontFileIndexRecord {
-                file_size: 1,
-                modified_at: 1,
-                extension: "otc".to_owned(),
-                faces: Vec::new(),
-                names: vec![
-                    sample_name("Legacy Family", 1, 400, false, 0),
-                    sample_name("Preferred Family", 16, 400, false, 0),
-                    sample_name("WWS Family", 21, 400, false, 0),
-                    sample_name("Legacy Regular", 2, 400, false, 0),
-                    sample_name("Preferred Regular", 17, 400, false, 0),
-                    sample_name("WWS Regular", 22, 400, false, 0),
-                    sample_name("Family Full", 4, 400, false, 0),
-                    sample_name("FamilyPS", 6, 400, false, 0),
+    fn collect_name_records_deduplicates_platforms_preferring_windows_and_skips_subfamilies() {
+        let analysis = FontFileAnalysis {
+            path: std::path::PathBuf::from("test.ttf"),
+            faces: vec![FontFaceAnalysis {
+                face_index: 0,
+                family_name: Some("Test Sans".to_owned()),
+                subfamily_name: Some("Regular".to_owned()),
+                full_name: Some("Test Sans".to_owned()),
+                postscript_name: None,
+                weight_class: Some(400),
+                is_bold: false,
+                is_italic: false,
+                num_glyphs: 100,
+                font_revision: 65536,
+                has_cjk_name: false,
+                aliases: Vec::new(),
+                name_records: vec![
+                    FontName {
+                        name_id: name_id::FAMILY,
+                        platform_id: 1, // Mac
+                        encoding_id: 0,
+                        language_id: 0,
+                        value: "test sans".to_owned(),
+                    },
+                    FontName {
+                        name_id: name_id::FAMILY,
+                        platform_id: 3, // Windows (should win)
+                        encoding_id: 1,
+                        language_id: 0x0409,
+                        value: "Test Sans".to_owned(),
+                    },
+                    FontName {
+                        name_id: name_id::SUBFAMILY,
+                        platform_id: 3,
+                        encoding_id: 1,
+                        language_id: 0x0409,
+                        value: "Regular".to_owned(),
+                    },
                 ],
-            },
-        );
+            }],
+        };
 
-        let meta = build_meta_record(std::path::Path::new("."), 0, records.iter());
-
-        assert_eq!(meta.otc_count, 1);
-        assert_eq!(meta.total_names, 8);
-        assert_eq!(meta.family_name_count, 3);
-        assert_eq!(meta.subfamily_name_count, 3);
-        assert_eq!(meta.full_name_count, 1);
-        assert_eq!(meta.postscript_name_count, 1);
+        let collected = collect_name_records(&analysis);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].name, "Test Sans");
+        assert_eq!(collected[0].name_id, name_id::FAMILY);
     }
 }

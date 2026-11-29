@@ -1,12 +1,14 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     path::PathBuf,
+    rc::Rc,
 };
 
 use anyhow::{Context, Result};
-use redb::ReadableDatabase;
+use redb::{ReadOnlyMultimapTable, ReadOnlyTable, ReadableDatabase};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::font::{
@@ -19,7 +21,7 @@ use super::store::path_to_db_text;
 use super::{
     schema::{
         FORWARD_INDEX_TABLE, FontFaceIndexRecord, FontFileIndexRecord, REVERSE_INDEX_TABLE, decode,
-        decode_reverse_paths, is_family_name_id, name_kind,
+        is_family_name_id,
     },
     store::{FontIndex, read_current_meta_record, relative_path_to_path_buf},
 };
@@ -28,13 +30,9 @@ use super::{
 pub struct FontMatch {
     pub requested_name: String,
     pub matched_name: String,
-    pub name_kind: String,
     pub font_path: PathBuf,
     pub relative_path: String,
     pub name_id: u16,
-    pub platform_id: u16,
-    pub encoding_id: u16,
-    pub language_id: u16,
 
     pub canonical_path: PathBuf,
     pub face_index: u32,
@@ -112,7 +110,72 @@ struct CandidateFaceEntry {
     has_cjk_name: bool,
 }
 
+/// Reusable read-only query session that keeps a single `redb` read transaction,
+/// validates schema metadata once, and caches decoded `FontFileIndexRecord` entries.
+pub struct IndexQuerySession {
+    root_path: PathBuf,
+    reverse_table: ReadOnlyMultimapTable<&'static str, &'static str>,
+    forward_table: ReadOnlyTable<&'static str, &'static [u8]>,
+    record_cache: RefCell<HashMap<String, Rc<FontFileIndexRecord>>>,
+}
+
 impl FontIndex {
+    pub fn query_session(&self) -> Result<IndexQuerySession> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .context("failed to start redb font index read transaction")?;
+        let meta = read_current_meta_record(&read_txn)?;
+        let reverse_table = read_txn
+            .open_multimap_table(REVERSE_INDEX_TABLE)
+            .context("failed to open redb font index reverse table")?;
+        let forward_table = read_txn
+            .open_table(FORWARD_INDEX_TABLE)
+            .context("failed to open redb font index forward table")?;
+
+        Ok(IndexQuerySession {
+            root_path: PathBuf::from(meta.root_path),
+            reverse_table,
+            forward_table,
+            record_cache: RefCell::new(HashMap::new()),
+        })
+    }
+
+    pub fn query_name(&self, font_name: &str) -> Result<Vec<FontMatch>> {
+        self.query_session()?.query_name(font_name)
+    }
+
+    pub fn query_name_with_style(
+        &self,
+        font_name: &str,
+        weight_class: Option<u16>,
+        is_italic: Option<bool>,
+    ) -> Result<Vec<FontMatch>> {
+        self.query_session()?
+            .query_name_with_style(font_name, weight_class, is_italic)
+    }
+
+    pub fn family_has_real_style(
+        &self,
+        base_family_name: &str,
+        need_bold: bool,
+        need_italic: bool,
+    ) -> Result<bool> {
+        self.query_session()?
+            .family_has_real_style(base_family_name, need_bold, need_italic)
+    }
+
+    pub fn match_spec(&self, req: &FontSpecRequest) -> Result<Option<SpecMatchResult>> {
+        self.query_session()?.match_spec(req)
+    }
+
+    #[cfg(test)]
+    pub fn resolve_font_specs(&self, requests: &[FontSpecRequest]) -> Result<ResolveReport> {
+        self.query_session()?.resolve_font_specs(requests)
+    }
+}
+
+impl IndexQuerySession {
     pub fn query_name(&self, font_name: &str) -> Result<Vec<FontMatch>> {
         self.query_name_with_style(font_name, None, None)
     }
@@ -252,6 +315,27 @@ impl FontIndex {
         Ok(report)
     }
 
+    fn load_forward_record(&self, relative_path: &str) -> Result<Rc<FontFileIndexRecord>> {
+        if let Some(cached) = self.record_cache.borrow().get(relative_path) {
+            return Ok(Rc::clone(cached));
+        }
+
+        let record = self
+            .forward_table
+            .get(relative_path)
+            .context("failed to read redb font index forward table")?
+            .map(|value| decode::<FontFileIndexRecord>(value.value()))
+            .transpose()?
+            .with_context(|| {
+                format!("reverse index points to missing font record {relative_path}")
+            })?;
+        let rc = Rc::new(record);
+        self.record_cache
+            .borrow_mut()
+            .insert(relative_path.to_owned(), Rc::clone(&rc));
+        Ok(rc)
+    }
+
     fn match_spec_exact_name(
         &self,
         lookup_name: &str,
@@ -388,40 +472,26 @@ impl FontIndex {
         requested_name: &str,
         name_norm: &str,
     ) -> Result<Vec<CandidateFaceEntry>> {
-        let read_txn = self
-            .db
-            .begin_read()
-            .context("failed to start redb font index read transaction")?;
-        let meta = read_current_meta_record(&read_txn)?;
-
-        let reverse_table = read_txn
-            .open_table(REVERSE_INDEX_TABLE)
-            .context("failed to open redb font index reverse table")?;
-        let Some(relative_paths) = reverse_table
+        let path_values = self
+            .reverse_table
             .get(name_norm)
-            .context("failed to read redb font index reverse table")?
-            .map(|value| decode_reverse_paths(value.value()))
-        else {
-            return Ok(Vec::new());
-        };
-        drop(reverse_table);
+            .context("failed to read redb font index reverse table")?;
 
-        let forward_table = read_txn
-            .open_table(FORWARD_INDEX_TABLE)
-            .context("failed to open redb font index forward table")?;
+        let mut relative_paths = Vec::new();
+        for item in path_values {
+            let guard = item.context("failed to read redb font index reverse entry")?;
+            relative_paths.push(guard.value().to_owned());
+        }
+
+        if relative_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let mut entries = Vec::new();
         let mut seen_matches = HashSet::new();
 
         for relative_path in relative_paths {
-            let record = forward_table
-                .get(relative_path.as_str())
-                .context("failed to read redb font index forward table")?
-                .map(|value| decode::<FontFileIndexRecord>(value.value()))
-                .transpose()?
-                .with_context(|| {
-                    format!("reverse index points to missing font record {relative_path}")
-                })?;
-
+            let record = self.load_forward_record(&relative_path)?;
             let face_map: HashMap<u32, &FontFaceIndexRecord> =
                 record.faces.iter().map(|f| (f.face_index, f)).collect();
 
@@ -434,9 +504,6 @@ impl FontIndex {
                     relative_path.clone(),
                     name.face_index,
                     name.name_id,
-                    name.platform_id,
-                    name.encoding_id,
-                    name.language_id,
                     name.name_norm.clone(),
                 );
                 if !seen_matches.insert(match_key) {
@@ -444,12 +511,11 @@ impl FontIndex {
                 }
 
                 let face_meta = face_map.get(&name.face_index).copied();
-                let weight_class = name
-                    .weight_class
-                    .or_else(|| face_meta.map(|f| f.weight_class));
+                let weight_class = face_meta.map(|f| f.weight_class);
                 let is_bold = face_meta
                     .map(|f| f.is_bold)
                     .unwrap_or_else(|| weight_class.unwrap_or(400) >= 700);
+                let is_italic = face_meta.map(|f| f.is_italic).unwrap_or(false);
                 let num_glyphs = face_meta.map(|f| f.num_glyphs).unwrap_or(0);
                 let font_revision = face_meta.map(|f| f.font_revision).unwrap_or(0);
                 let has_cjk_name = face_meta.map(|f| f.has_cjk_name).unwrap_or(false);
@@ -457,25 +523,22 @@ impl FontIndex {
                     .map(|f| f.primary_family_norm.clone())
                     .unwrap_or_else(|| name.name_norm.clone());
 
-                let font_path =
-                    PathBuf::from(&meta.root_path).join(relative_path_to_path_buf(&relative_path));
+                let font_path = self
+                    .root_path
+                    .join(relative_path_to_path_buf(&relative_path));
 
                 entries.push(CandidateFaceEntry {
                     font_match: FontMatch {
                         requested_name: requested_name.to_owned(),
                         matched_name: name.name.clone(),
-                        name_kind: name_kind(name.name_id).to_owned(),
                         font_path: font_path.clone(),
                         relative_path: relative_path.clone(),
                         name_id: name.name_id,
-                        platform_id: name.platform_id,
-                        encoding_id: name.encoding_id,
-                        language_id: name.language_id,
                         canonical_path: font_path,
                         face_index: name.face_index,
                         weight_class,
                         is_bold,
-                        is_italic: name.is_italic,
+                        is_italic,
                         num_glyphs,
                         font_revision,
                         modified_at: record.modified_at,
@@ -488,6 +551,11 @@ impl FontIndex {
         }
 
         Ok(entries)
+    }
+
+    #[cfg(test)]
+    fn cached_record_count(&self) -> usize {
+        self.record_cache.borrow().len()
     }
 }
 
@@ -620,9 +688,6 @@ fn sort_font_matches(matches: &mut [FontMatch]) {
             .then_with(|| left.is_italic.cmp(&right.is_italic))
             .then_with(|| left.name_id.cmp(&right.name_id))
             .then_with(|| left.matched_name.cmp(&right.matched_name))
-            .then_with(|| left.platform_id.cmp(&right.platform_id))
-            .then_with(|| left.encoding_id.cmp(&right.encoding_id))
-            .then_with(|| left.language_id.cmp(&right.language_id))
     });
 }
 
@@ -633,7 +698,10 @@ mod tests {
     use crate::font::{
         index::{
             FontSpecRequest, canonicalize_font_root,
-            schema::{FontFaceIndexRecord, FontFileIndexRecord, FontNameRecord, build_meta_record},
+            schema::{
+                FontExtension, FontFaceIndexRecord, FontFileIndexRecord, FontNameRecord,
+                build_meta_record,
+            },
             store::FontIndex,
         },
         style_match::WeightRequest,
@@ -653,30 +721,36 @@ mod tests {
             FontFileIndexRecord {
                 file_size: 1,
                 modified_at: 1,
-                extension: "ttf".to_owned(),
-                faces: Vec::new(),
+                extension: FontExtension::Ttf,
+                faces: vec![FontFaceIndexRecord {
+                    face_index: 0,
+                    primary_family_norm: "spaced family".to_owned(),
+                    weight_class: 400,
+                    is_bold: false,
+                    is_italic: false,
+                    num_glyphs: 100,
+                    font_revision: 65536,
+                    has_cjk_name: false,
+                }],
                 names: vec![FontNameRecord {
                     face_index: 0,
                     name_id: 1,
-                    platform_id: 3,
-                    encoding_id: 1,
-                    language_id: 0x0409,
                     name: "Spaced Family".to_owned(),
                     name_norm: "spaced family".to_owned(),
-                    weight_class: Some(400),
-                    is_italic: false,
                 }],
             },
         );
-        let meta = build_meta_record(&root_path, 0, records.iter());
-        let index = FontIndex::open(&db_path)?;
+        let meta = build_meta_record(&root_path, 0, records.len() as u64);
+        let mut index = FontIndex::open(&db_path)?;
         index.write_rebuilt_index(&meta, &records)?;
 
-        let matches = index.query_name("Spaced Family")?;
+        let session = index.query_session()?;
+        let matches = session.query_name("Spaced Family")?;
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].relative_path, " Spaced Font.ttf");
         assert_eq!(matches[0].font_path, root_path.join(" Spaced Font.ttf"));
+        assert_eq!(session.cached_record_count(), 1);
         Ok(())
     }
 
@@ -695,7 +769,7 @@ mod tests {
             FontFileIndexRecord {
                 file_size: 10,
                 modified_at: 500,
-                extension: "ttf".to_owned(),
+                extension: FontExtension::Ttf,
                 faces: vec![FontFaceIndexRecord {
                     face_index: 0,
                     primary_family_norm: "dup sans".to_owned(),
@@ -709,13 +783,8 @@ mod tests {
                 names: vec![FontNameRecord {
                     face_index: 0,
                     name_id: 1,
-                    platform_id: 3,
-                    encoding_id: 1,
-                    language_id: 0x0409,
                     name: "Dup Sans".to_owned(),
                     name_norm: "dup sans".to_owned(),
-                    weight_class: Some(400),
-                    is_italic: false,
                 }],
             },
         );
@@ -724,7 +793,7 @@ mod tests {
             FontFileIndexRecord {
                 file_size: 10,
                 modified_at: 100, // older mtime, but higher font_revision!
-                extension: "ttf".to_owned(),
+                extension: FontExtension::Ttf,
                 faces: vec![FontFaceIndexRecord {
                     face_index: 0,
                     primary_family_norm: "dup sans".to_owned(),
@@ -738,19 +807,14 @@ mod tests {
                 names: vec![FontNameRecord {
                     face_index: 0,
                     name_id: 1,
-                    platform_id: 3,
-                    encoding_id: 1,
-                    language_id: 0x0409,
                     name: "Dup Sans".to_owned(),
                     name_norm: "dup sans".to_owned(),
-                    weight_class: Some(400),
-                    is_italic: false,
                 }],
             },
         );
 
-        let meta = build_meta_record(&root_path, 0, records.iter());
-        let index = FontIndex::open(&db_path)?;
+        let meta = build_meta_record(&root_path, 0, records.len() as u64);
+        let mut index = FontIndex::open(&db_path)?;
         index.write_rebuilt_index(&meta, &records)?;
 
         let report = index.resolve_font_specs(&[FontSpecRequest {
