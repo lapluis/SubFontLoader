@@ -16,7 +16,7 @@ use super::{
 };
 
 /// Current redb index schema version.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 /// Key of the metadata record stored in [`META_TABLE`].
 pub(super) const META_KEY: &str = "state";
 pub(super) const REVERSE_NAME_IDS: &[u16] = &[
@@ -24,6 +24,7 @@ pub(super) const REVERSE_NAME_IDS: &[u16] = &[
     name_id::FULL_NAME,
     name_id::POST_SCRIPT_NAME,
     name_id::TYPOGRAPHIC_FAMILY,
+    name_id::WWS_FAMILY,
 ];
 
 /// Redb table holding the [`MetaRecord`] under [`META_KEY`].
@@ -49,12 +50,25 @@ pub struct MetaRecord {
     pub ttf_count: u64,
     pub otf_count: u64,
     pub ttc_count: u64,
+    pub otc_count: u64,
 
     pub total_names: u64,
     pub family_name_count: u64,
     pub subfamily_name_count: u64,
     pub full_name_count: u64,
     pub postscript_name_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FontFaceIndexRecord {
+    pub face_index: u32,
+    pub primary_family_norm: String,
+    pub weight_class: u16,
+    pub is_bold: bool,
+    pub is_italic: bool,
+    pub num_glyphs: u16,
+    pub font_revision: u32,
+    pub has_cjk_name: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,8 +78,11 @@ pub struct FontFileIndexRecord {
     /// Unix timestamp in nanoseconds.
     pub modified_at: i64,
 
-    /// Lowercase extension without dot, for example "ttf", "otf", or "ttc".
+    /// Lowercase extension without dot, for example "ttf", "otf", "ttc", or "otc".
     pub extension: String,
+
+    #[serde(default)]
+    pub faces: Vec<FontFaceIndexRecord>,
 
     pub names: Vec<FontNameRecord>,
 }
@@ -84,6 +101,13 @@ pub struct FontNameRecord {
 
     pub weight_class: Option<u16>,
     pub is_italic: bool,
+}
+
+pub(crate) fn is_family_name_id(name_id: u16) -> bool {
+    matches!(
+        name_id,
+        name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY | name_id::WWS_FAMILY
+    )
 }
 
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -118,6 +142,33 @@ pub(super) fn index_record_matches_file(
     record.file_size == file_size
         && record.modified_at == modified_at
         && record.extension.eq_ignore_ascii_case(extension)
+}
+
+pub(super) fn collect_face_records(analysis: &FontFileAnalysis) -> Vec<FontFaceIndexRecord> {
+    analysis
+        .faces
+        .iter()
+        .map(|face| {
+            let primary_family_norm = face
+                .family_name
+                .as_deref()
+                .or(face.full_name.as_deref())
+                .or(face.postscript_name.as_deref())
+                .map(normalize_font_name)
+                .unwrap_or_default();
+
+            FontFaceIndexRecord {
+                face_index: face.face_index,
+                primary_family_norm,
+                weight_class: face.weight_class.unwrap_or(400),
+                is_bold: face.is_bold,
+                is_italic: face.is_italic,
+                num_glyphs: face.num_glyphs,
+                font_revision: face.font_revision,
+                has_cjk_name: face.has_cjk_name,
+            }
+        })
+        .collect()
 }
 
 pub(super) fn collect_name_records(analysis: &FontFileAnalysis) -> Vec<FontNameRecord> {
@@ -208,14 +259,17 @@ pub(super) fn build_meta_record<'a>(
             "ttf" => meta.ttf_count += 1,
             "otf" => meta.otf_count += 1,
             "ttc" => meta.ttc_count += 1,
+            "otc" => meta.otc_count += 1,
             _ => {}
         }
 
         for name in &record.names {
             meta.total_names += 1;
             match name.name_id {
-                name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY => meta.family_name_count += 1,
-                name_id::SUBFAMILY | name_id::TYPOGRAPHIC_SUBFAMILY => {
+                name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY | name_id::WWS_FAMILY => {
+                    meta.family_name_count += 1
+                }
+                name_id::SUBFAMILY | name_id::TYPOGRAPHIC_SUBFAMILY | name_id::WWS_SUBFAMILY => {
                     meta.subfamily_name_count += 1
                 }
                 name_id::FULL_NAME => meta.full_name_count += 1,
@@ -237,6 +291,7 @@ pub(super) fn build_empty_meta_record(root_path: &Path) -> MetaRecord {
         ttf_count: 0,
         otf_count: 0,
         ttc_count: 0,
+        otc_count: 0,
         total_names: 0,
         family_name_count: 0,
         subfamily_name_count: 0,
@@ -253,6 +308,8 @@ pub(super) fn name_kind(name_id: u16) -> &'static str {
         name_id::POST_SCRIPT_NAME => "postscript_name",
         name_id::TYPOGRAPHIC_FAMILY => "typographic_family_name",
         name_id::TYPOGRAPHIC_SUBFAMILY => "typographic_subfamily_name",
+        name_id::WWS_FAMILY => "wws_family_name",
+        name_id::WWS_SUBFAMILY => "wws_subfamily_name",
         _ => "name",
     }
 }
@@ -272,6 +329,7 @@ mod tests {
             file_size: 1,
             modified_at: 1,
             extension: "ttf".to_owned(),
+            faces: Vec::new(),
             names,
         }
     }
@@ -341,33 +399,43 @@ mod tests {
     }
 
     #[test]
-    fn reverse_index_includes_typographic_family_names() {
+    fn reverse_index_includes_typographic_and_wws_family_names() {
         let mut records = BTreeMap::new();
         records.insert(
             "Family-Regular.ttf".to_owned(),
-            sample_record(vec![sample_name("Preferred Family", 16, 400, false, 0)]),
+            sample_record(vec![
+                sample_name("Preferred Family", 16, 400, false, 0),
+                sample_name("WWS Family", 21, 400, false, 0),
+            ]),
         );
         let reverse = build_reverse_index_records(&records);
 
         assert!(reverse.contains_key("preferred family"));
+        assert!(reverse.contains_key("wws family"));
     }
 
     #[test]
-    fn reverse_index_ignores_typographic_subfamily_names() {
+    fn reverse_index_ignores_typographic_and_wws_subfamily_names() {
         let mut records = BTreeMap::new();
         records.insert(
             "Family-Regular.ttf".to_owned(),
-            sample_record(vec![sample_name("Preferred Regular", 17, 400, false, 0)]),
+            sample_record(vec![
+                sample_name("Preferred Regular", 17, 400, false, 0),
+                sample_name("WWS Regular", 22, 400, false, 0),
+            ]),
         );
         let reverse = build_reverse_index_records(&records);
 
         assert!(!reverse.contains_key("preferred regular"));
+        assert!(!reverse.contains_key("wws regular"));
     }
 
     #[test]
-    fn typographic_name_ids_have_specific_labels() {
+    fn typographic_and_wws_name_ids_have_specific_labels() {
         assert_eq!(name_kind(16), "typographic_family_name");
         assert_eq!(name_kind(17), "typographic_subfamily_name");
+        assert_eq!(name_kind(21), "wws_family_name");
+        assert_eq!(name_kind(22), "wws_subfamily_name");
     }
 
     #[test]
@@ -390,25 +458,34 @@ mod tests {
     }
 
     #[test]
-    fn meta_record_counts_typographic_family_and_subfamily_names() {
+    fn meta_record_counts_otc_typographic_and_wws_names() {
         let mut records = BTreeMap::new();
         records.insert(
-            "Family.ttf".to_owned(),
-            sample_record(vec![
-                sample_name("Legacy Family", 1, 400, false, 0),
-                sample_name("Preferred Family", 16, 400, false, 0),
-                sample_name("Legacy Regular", 2, 400, false, 0),
-                sample_name("Preferred Regular", 17, 400, false, 0),
-                sample_name("Family Full", 4, 400, false, 0),
-                sample_name("FamilyPS", 6, 400, false, 0),
-            ]),
+            "Family.otc".to_owned(),
+            FontFileIndexRecord {
+                file_size: 1,
+                modified_at: 1,
+                extension: "otc".to_owned(),
+                faces: Vec::new(),
+                names: vec![
+                    sample_name("Legacy Family", 1, 400, false, 0),
+                    sample_name("Preferred Family", 16, 400, false, 0),
+                    sample_name("WWS Family", 21, 400, false, 0),
+                    sample_name("Legacy Regular", 2, 400, false, 0),
+                    sample_name("Preferred Regular", 17, 400, false, 0),
+                    sample_name("WWS Regular", 22, 400, false, 0),
+                    sample_name("Family Full", 4, 400, false, 0),
+                    sample_name("FamilyPS", 6, 400, false, 0),
+                ],
+            },
         );
 
         let meta = build_meta_record(std::path::Path::new("."), 0, records.iter());
 
-        assert_eq!(meta.total_names, 6);
-        assert_eq!(meta.family_name_count, 2);
-        assert_eq!(meta.subfamily_name_count, 2);
+        assert_eq!(meta.otc_count, 1);
+        assert_eq!(meta.total_names, 8);
+        assert_eq!(meta.family_name_count, 3);
+        assert_eq!(meta.subfamily_name_count, 3);
         assert_eq!(meta.full_name_count, 1);
         assert_eq!(meta.postscript_name_count, 1);
     }

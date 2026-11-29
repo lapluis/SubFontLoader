@@ -13,6 +13,8 @@ pub struct GuiConfig {
     pub auto_index_on_startup: bool,
     pub auto_load_startup_subtitles: bool,
     pub avoid_system_fonts: bool,
+    pub check_missing_glyphs: bool,
+    pub skip_zero_duration_lines: bool,
 }
 
 impl Default for GuiConfig {
@@ -22,6 +24,8 @@ impl Default for GuiConfig {
             auto_index_on_startup: true,
             auto_load_startup_subtitles: true,
             avoid_system_fonts: true,
+            check_missing_glyphs: true,
+            skip_zero_duration_lines: true,
         }
     }
 }

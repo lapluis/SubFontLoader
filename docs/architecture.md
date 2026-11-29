@@ -51,7 +51,7 @@ When files are dropped onto `sub_font_loader.exe` (or selected via the Load butt
 flowchart LR
     DROP["Dropped / Selected Inputs"] --> CLASSIFY["discover::classify_dropped_inputs"]
 
-    CLASSIFY -->|"All .ttf/.otf/.ttc"| DIRECT_FILES["service::load_direct_font_files\n(no index required)"]
+    CLASSIFY -->|"All .ttf/.otf/.ttc/.otc"| DIRECT_FILES["service::load_direct_font_files\n(no index required)"]
     CLASSIFY -->|"Single *[Fonts].zip/.7z/.rar"| DIRECT_ARC["discover::prepare_direct_font_archive\n(verify flat root, fonts only)"]
     CLASSIFY -->|"Subtitles / Folders / Other Archives"| SUB_FLOW["service::resolve_and_load_subtitles\n(requires ready FontIndex)"]
 
@@ -70,20 +70,24 @@ src/
 ├── discover.rs             # Directory/archive input prep, font/subtitle discovery, drop classification
 ├── service.rs              # Cross-module indexing, subtitle resolution, and direct font loading workflows
 ├── font/
-│   ├── mod.rs              # Font analysis facade and shared OpenType name ID constants
-│   ├── names.rs            # ttf-parser name-table decoding and alias extraction
-│   ├── system.rs           # Windows system font directory scanning and alias cache (OnceLock)
+│   ├── mod.rs              # Font analysis facade and shared OpenType helpers
+│   ├── names.rs            # ttf-parser name/head/OS2/maxp decoding and alias synthesis
+│   ├── style_match.rs      # Bold/weight/italic style matching and direct-binding rules
+│   ├── glyphs.rs           # On-demand cmap UTF-32 glyph coverage checker
+│   ├── system.rs           # Windows system font directory & registry scanning cache
 │   └── index/
 │       ├── mod.rs          # FontIndex facade and public index types
 │       ├── schema.rs       # Internal redb table definitions, records, and bincode codecs
 │       ├── store.rs        # Index open/rebuild/incremental update and inspection logic
-│       ├── query.rs        # Name normalization, reverse lookup, style matching, and resolution
+│       ├── query.rs        # Name normalization, style-aware lookup, and duplicate arbitration
 │       └── export.rs       # Flat name CSV and raw table (JSON/CSV) exporters
 ├── subtitle/
 │   ├── mod.rs              # Subtitle analysis facade
 │   ├── encoding.rs         # BOM, ASS charset hint, and CJK fallback decoding
-│   ├── ass.rs              # ASS/SSA style and dialogue parser
-│   └── fonts.rs            # Required, inline, unused font, and missing style analysis
+│   ├── diagnostics.rs      # Structured subtitle warning types and ASS charset validation
+│   ├── compat.rs           # Suffix anti-patterns and locale-decoupled CJK compatibility rules
+│   ├── ass.rs              # ASS/SSA section, style, embedded section, and dialogue parser
+│   └── fonts.rs            # Lazy inline state machine, character collection, and style checks
 ├── font_loader/
 │   ├── mod.rs              # Font registration facade (re-exported as `session` in lib.rs for compatibility)
 │   ├── windows.rs          # Win32 GDI wrappers (Add/RemoveFontResourceW, WM_FONTCHANGE, EnumFontFamiliesExW)

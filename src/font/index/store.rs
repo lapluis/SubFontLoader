@@ -13,8 +13,8 @@ use crate::{discover, font::analyze_font_file};
 use super::schema::{
     FORWARD_INDEX_TABLE, FontFileIndexRecord, META_KEY, META_TABLE, MetaRecord,
     REVERSE_INDEX_TABLE, SCHEMA_VERSION, build_empty_meta_record, build_meta_record,
-    build_reverse_index_records, collect_name_records, decode, encode, encode_reverse_paths,
-    index_record_matches_file,
+    build_reverse_index_records, collect_face_records, collect_name_records, decode, encode,
+    encode_reverse_paths, index_record_matches_file,
 };
 
 pub struct FontIndex {
@@ -634,6 +634,7 @@ fn analyze_index_record(
         file_size,
         modified_at,
         extension,
+        faces: collect_face_records(&analysis),
         names: collect_name_records(&analysis),
     }))
 }
@@ -750,6 +751,7 @@ mod tests {
                 file_size: 1,
                 modified_at: 1,
                 extension: "ttf".to_owned(),
+                faces: Vec::new(),
                 names: vec![sample_name("Broken Family")],
             },
         );
@@ -800,6 +802,7 @@ mod tests {
                 file_size: metadata.len(),
                 modified_at,
                 extension: "ttf".to_owned(),
+                faces: Vec::new(),
                 names: vec![sample_name("Unchanged Family")],
             },
         );
@@ -837,6 +840,7 @@ mod tests {
                     file_size: metadata.len(),
                     modified_at: system_time_to_unix_timestamp_nanos(metadata.modified()?),
                     extension: "ttf".to_owned(),
+                    faces: Vec::new(),
                     names: vec![sample_name("Test Family")],
                 },
             );

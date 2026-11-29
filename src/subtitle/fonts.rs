@@ -1,11 +1,34 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Result, bail};
 
-use super::{ass, encoding};
+use crate::font::{
+    index::{FontSpecRequest, normalize_font_name},
+    style_match::WeightRequest,
+};
+
+use super::{
+    ass::{self, AssDialogue},
+    compat::{FontUsageContext, evaluate_font_compatibility},
+    diagnostics::{SubtitleWarning, SubtitleWarningKind, is_valid_ass_encoding},
+    encoding,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubtitleAnalyzeOptions {
+    pub skip_zero_duration: bool,
+}
+
+impl Default for SubtitleAnalyzeOptions {
+    fn default() -> Self {
+        Self {
+            skip_zero_duration: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubtitleFontUsage {
@@ -14,6 +37,10 @@ pub struct SubtitleFontUsage {
     pub declared_but_unused_fonts: BTreeSet<String>,
     pub inline_fonts: BTreeSet<String>,
     pub missing_styles: BTreeSet<String>,
+    pub required_specs: BTreeSet<FontSpecRequest>,
+    pub spec_chars: BTreeMap<FontSpecRequest, BTreeMap<char, BTreeSet<usize>>>,
+    pub used_contexts: Vec<FontUsageContext>,
+    pub warnings: Vec<SubtitleWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,25 +58,150 @@ pub struct SubtitleFontReport {
     pub declared_but_unused_fonts: BTreeSet<String>,
     pub inline_fonts: BTreeSet<String>,
     pub missing_styles: BTreeSet<String>,
+    pub required_specs: BTreeSet<FontSpecRequest>,
+    pub spec_char_locations:
+        BTreeMap<FontSpecRequest, BTreeMap<char, BTreeMap<PathBuf, BTreeSet<usize>>>>,
+    pub file_warnings: BTreeMap<PathBuf, Vec<SubtitleWarning>>,
+}
+
+#[derive(Debug, Clone)]
+struct StyleFontDef {
+    font_name: String,
+    is_vertical: bool,
+    weight: WeightRequest,
+    is_italic: bool,
+    encoding: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InlineFontState {
+    font_name: String,
+    is_vertical: bool,
+    weight: WeightRequest,
+    is_italic: bool,
+    encoding: u16,
+    is_from_style_or_reset: bool,
+}
+
+impl InlineFontState {
+    fn from_style(style: &StyleFontDef) -> Self {
+        Self {
+            font_name: style.font_name.clone(),
+            is_vertical: style.is_vertical,
+            weight: style.weight,
+            is_italic: style.is_italic,
+            encoding: style.encoding,
+            is_from_style_or_reset: true,
+        }
+    }
 }
 
 pub fn analyze_ass_text(text: &str) -> SubtitleFontUsage {
+    analyze_ass_text_with_options(text, SubtitleAnalyzeOptions::default())
+}
+
+pub fn analyze_ass_text_with_options(
+    text: &str,
+    options: SubtitleAnalyzeOptions,
+) -> SubtitleFontUsage {
     let document = ass::parse_ass(text);
-    let mut usage = SubtitleFontUsage::default();
-    let mut style_fonts = BTreeMap::new();
+    let mut usage = SubtitleFontUsage {
+        warnings: document.syntax_warnings,
+        ..SubtitleFontUsage::default()
+    };
+
+    for (line, mapping) in &document.subset_comments {
+        usage.warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::SubsetComment,
+            line: Some(*line),
+            item: "Font Subset".to_owned(),
+            message: format!("Subtitle contains subsetted font mapping: {mapping}"),
+        });
+    }
+
+    if document.has_embedded_fonts_section {
+        let detail = if document.embedded_items.is_empty() {
+            "Subtitle contains an embedded [Fonts] section".to_owned()
+        } else {
+            let names = document
+                .embedded_items
+                .iter()
+                .map(|(_, n)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Subtitle contains embedded [Fonts] section ({names}); external library lookup may not match embedded names"
+            )
+        };
+        usage.warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::EmbeddedSection,
+            line: document.embedded_items.first().map(|(l, _)| *l),
+            item: "[Fonts]".to_owned(),
+            message: detail,
+        });
+    }
+
+    let mut style_defs = BTreeMap::<String, StyleFontDef>::new();
+    let mut canonical_names = HashSet::<String>::new();
 
     for style in document.styles {
-        let Some(font_name) = clean_ass_font_name(&style.font_name) else {
+        let Some((font_name, is_vertical)) = parse_ass_font_name(&style.font_name) else {
             continue;
         };
 
-        insert_ci(&mut usage.declared_fonts, font_name.clone());
-        style_fonts.insert(style_key(&style.name), font_name);
+        let canonical = insert_or_get_ci(&mut usage.declared_fonts, &font_name);
+        canonical_names.insert(canonical.clone());
+        style_defs.insert(
+            style_key(&style.name),
+            StyleFontDef {
+                font_name: canonical,
+                is_vertical,
+                weight: style.weight,
+                is_italic: style.is_italic,
+                encoding: style.encoding,
+            },
+        );
     }
 
+    let mut missing_style_lines: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    let mut context_map: BTreeMap<(String, bool, u16, bool), FontUsageContext> = BTreeMap::new();
+
     for dialogue in document.dialogues {
-        add_style_font(&dialogue.style, &style_fonts, &mut usage);
-        analyze_override_tags(&dialogue.text, &dialogue.style, &style_fonts, &mut usage);
+        if options.skip_zero_duration
+            && let (Some(start), Some(end)) = (&dialogue.start, &dialogue.end)
+            && start == end
+        {
+            continue;
+        }
+
+        analyze_dialogue_line(
+            &dialogue,
+            document.wrap_style,
+            &style_defs,
+            &mut usage,
+            &mut missing_style_lines,
+            &mut context_map,
+        );
+    }
+
+    for (missing_style, lines) in missing_style_lines {
+        let first_line = lines.iter().next().copied();
+        let line_summary = format_line_list(&lines, 6);
+        usage.warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::UndefinedStyle,
+            line: first_line,
+            item: missing_style.clone(),
+            message: format!(
+                "Style '{missing_style}' is not defined in [V4+ Styles] (fell back to Default; {line_summary})"
+            ),
+        });
+    }
+
+    usage.used_contexts = context_map.into_values().collect();
+    for ctx in &usage.used_contexts {
+        usage
+            .warnings
+            .extend(evaluate_font_compatibility(ctx, None));
     }
 
     usage.declared_but_unused_fonts =
@@ -59,20 +211,69 @@ pub fn analyze_ass_text(text: &str) -> SubtitleFontUsage {
 }
 
 pub fn analyze_subtitle_fonts(path: &Path) -> Result<SubtitleFontUsage> {
+    analyze_subtitle_fonts_with_options(path, SubtitleAnalyzeOptions::default())
+}
+
+pub fn analyze_subtitle_fonts_with_options(
+    path: &Path,
+    options: SubtitleAnalyzeOptions,
+) -> Result<SubtitleFontUsage> {
     let text = encoding::read_subtitle_text(path)?;
-    Ok(analyze_ass_text(&text))
+    Ok(analyze_ass_text_with_options(&text, options))
 }
 
 pub fn analyze_subtitle_font_report(paths: &[PathBuf]) -> Result<SubtitleFontReport> {
+    analyze_subtitle_font_report_with_options(paths, SubtitleAnalyzeOptions::default())
+}
+
+pub fn analyze_subtitle_font_report_with_options(
+    paths: &[PathBuf],
+    options: SubtitleAnalyzeOptions,
+) -> Result<SubtitleFontReport> {
     let mut report = SubtitleFontReport::default();
+    let mut canonical_names = BTreeMap::<String, String>::new();
 
     for path in paths {
-        match analyze_subtitle_fonts(path) {
+        match analyze_subtitle_fonts_with_options(path, options) {
             Ok(usage) => {
                 extend_ci(&mut report.declared_fonts, &usage.declared_fonts);
                 extend_ci(&mut report.required_fonts, &usage.required_fonts);
                 extend_ci(&mut report.inline_fonts, &usage.inline_fonts);
                 extend_ci(&mut report.missing_styles, &usage.missing_styles);
+
+                for spec in &usage.required_specs {
+                    let norm = normalize_font_name(&spec.font_name);
+                    let canon_name = canonical_names
+                        .entry(norm)
+                        .or_insert_with(|| spec.font_name.clone())
+                        .clone();
+                    let canon_spec = FontSpecRequest {
+                        font_name: canon_name,
+                        weight: spec.weight,
+                        is_italic: spec.is_italic,
+                    };
+                    report.required_specs.insert(canon_spec.clone());
+
+                    if let Some(char_map) = usage.spec_chars.get(spec) {
+                        let target_char_map =
+                            report.spec_char_locations.entry(canon_spec).or_default();
+                        for (&ch, lines) in char_map {
+                            target_char_map
+                                .entry(ch)
+                                .or_default()
+                                .entry(path.clone())
+                                .or_default()
+                                .extend(lines.iter().copied());
+                        }
+                    }
+                }
+
+                if !usage.warnings.is_empty() {
+                    report
+                        .file_warnings
+                        .insert(path.clone(), usage.warnings.clone());
+                }
+
                 report.files.insert(path.clone(), usage);
             }
             Err(error) => report.failed_files.push(SubtitleFileError {
@@ -98,38 +299,107 @@ pub fn analyze_subtitle_font_report(paths: &[PathBuf]) -> Result<SubtitleFontRep
     Ok(report)
 }
 
-fn analyze_override_tags(
-    text: &str,
-    original_style: &str,
-    style_fonts: &BTreeMap<String, String>,
+fn analyze_dialogue_line(
+    dialogue: &AssDialogue,
+    script_wrap_style: u8,
+    style_defs: &BTreeMap<String, StyleFontDef>,
     usage: &mut SubtitleFontUsage,
+    missing_style_lines: &mut BTreeMap<String, BTreeSet<usize>>,
+    context_map: &mut BTreeMap<(String, bool, u16, bool), FontUsageContext>,
 ) {
-    let mut remaining = text;
+    if has_srt_override_residue(&dialogue.text) {
+        usage.warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::TagResidue,
+            line: Some(dialogue.line),
+            item: "SRT/HTML Tags".to_owned(),
+            message: "Dialogue contains SRT/HTML tag residue ('<b>', '<i>', or ' face=')"
+                .to_owned(),
+        });
+    }
 
-    while let Some(open_index) = remaining.find('{') {
-        let block_start = open_index + 1;
-        let Some(close_offset) = remaining[block_start..].find('}') else {
+    let base_style = resolve_style_ref(
+        &dialogue.style,
+        dialogue.line,
+        style_defs,
+        usage,
+        missing_style_lines,
+    );
+
+    let mut cur_state = base_style.map(InlineFontState::from_style);
+    let mut pending_transforms = Vec::<InlineFontState>::new();
+    let mut drawing_level = 0u32;
+    let mut wrap_style = script_wrap_style;
+    let mut reported_fullwidth_tag = false;
+    let mut reported_bad_fe = false;
+
+    let mut remaining = dialogue.text.as_str();
+    loop {
+        let next_brace = find_complete_override_block(remaining);
+        let text_slice = match next_brace {
+            Some((open_idx, _)) => &remaining[..open_idx],
+            None => remaining,
+        };
+
+        if !text_slice.is_empty() && drawing_level == 0 {
+            let rendered = decode_ass_text_escapes(text_slice, wrap_style);
+            if !rendered.is_empty() {
+                if let Some(state) = &cur_state {
+                    confirm_state_usage(state, &rendered, dialogue.line, usage, context_map);
+                }
+                for anim_state in pending_transforms.drain(..) {
+                    confirm_state_usage(&anim_state, &rendered, dialogue.line, usage, context_map);
+                }
+            }
+        }
+
+        let Some((open_idx, close_idx)) = next_brace else {
             break;
         };
 
-        let block_end = block_start + close_offset;
-        parse_override_block(
-            &remaining[block_start..block_end],
-            original_style,
-            style_fonts,
+        let block = &remaining[open_idx + 1..close_idx];
+        if !reported_fullwidth_tag && has_non_ascii_in_override_block(block) {
+            reported_fullwidth_tag = true;
+            usage.warnings.push(SubtitleWarning {
+                kind: SubtitleWarningKind::TagResidue,
+                line: Some(dialogue.line),
+                item: "Override Block".to_owned(),
+                message: "Override block '{...}' contains non-ASCII / full-width characters outside \\fn and \\r".to_owned(),
+            });
+        }
+
+        apply_override_block(
+            block,
+            dialogue.line,
+            base_style,
+            style_defs,
+            &mut cur_state,
+            &mut pending_transforms,
+            &mut drawing_level,
+            &mut wrap_style,
+            &mut reported_bad_fe,
             usage,
+            missing_style_lines,
         );
-        remaining = &remaining[block_end + 1..];
+
+        remaining = &remaining[close_idx + 1..];
     }
 }
 
-fn parse_override_block(
+#[allow(clippy::too_many_arguments)]
+fn apply_override_block(
     block: &str,
-    original_style: &str,
-    style_fonts: &BTreeMap<String, String>,
+    line_no: usize,
+    base_style: Option<&StyleFontDef>,
+    style_defs: &BTreeMap<String, StyleFontDef>,
+    cur_state: &mut Option<InlineFontState>,
+    pending_transforms: &mut Vec<InlineFontState>,
+    drawing_level: &mut u32,
+    wrap_style: &mut u8,
+    reported_bad_fe: &mut bool,
     usage: &mut SubtitleFontUsage,
+    missing_style_lines: &mut BTreeMap<String, BTreeSet<usize>>,
 ) {
-    let mut index = 0;
+    let mut index = 0usize;
 
     while let Some(command_offset) = block[index..].find('\\') {
         index += command_offset + 1;
@@ -139,35 +409,451 @@ fn parse_override_block(
 
         if let Some((inner, consumed)) = parse_transform_block(command) {
             if let Some(first_slash) = inner.find('\\') {
-                parse_override_block(&inner[first_slash..], original_style, style_fonts, usage);
+                let mut anim_state = cur_state.clone();
+                let mut dummy_transforms = Vec::new();
+                let mut dummy_drawing = *drawing_level;
+                let mut dummy_wrap = *wrap_style;
+                apply_override_block(
+                    &inner[first_slash..],
+                    line_no,
+                    base_style,
+                    style_defs,
+                    &mut anim_state,
+                    &mut dummy_transforms,
+                    &mut dummy_drawing,
+                    &mut dummy_wrap,
+                    reported_bad_fe,
+                    usage,
+                    missing_style_lines,
+                );
+                if let Some(anim) = anim_state
+                    && cur_state.as_ref() != Some(&anim)
+                    && !pending_transforms.contains(&anim)
+                {
+                    pending_transforms.push(anim);
+                }
+                for nested in dummy_transforms {
+                    if !pending_transforms.contains(&nested) {
+                        pending_transforms.push(nested);
+                    }
+                }
             }
             index += consumed;
             continue;
         }
 
         if starts_with_ci(command, "fn") {
-            let (font_name, consumed) = read_command_argument(&command[2..]);
-            if let Some(font_name) = clean_ass_font_name(font_name) {
-                insert_ci(&mut usage.inline_fonts, font_name.clone());
-                insert_ci(&mut usage.required_fonts, font_name);
+            let (raw_arg, consumed) = read_command_argument(&command[2..]);
+            let trimmed = raw_arg.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                // Reset font_name & vertical flag back to dialogue base style (VSFilter behavior)
+                if let Some(base) = base_style {
+                    let state = cur_state.get_or_insert_with(|| InlineFontState::from_style(base));
+                    state.font_name = base.font_name.clone();
+                    state.is_vertical = base.is_vertical;
+                    state.is_from_style_or_reset = true;
+                } else {
+                    *cur_state = None;
+                }
+            } else if trimmed == "@"
+                || trimmed
+                    .strip_prefix('@')
+                    .is_some_and(|s| s.trim().is_empty())
+            {
+                usage.warnings.push(SubtitleWarning {
+                    kind: SubtitleWarningKind::AssSyntax,
+                    line: Some(line_no),
+                    item: "\\fn".to_owned(),
+                    message: format!("Illegal isolated '@' in \\fn tag: \\fn{trimmed}"),
+                });
+            } else if let Some((font_name, is_vertical)) = parse_ass_font_name(trimmed) {
+                let canonical = canonicalize_font_casing(&usage.declared_fonts, &font_name);
+                match cur_state {
+                    Some(state) => {
+                        state.font_name = canonical;
+                        state.is_vertical = is_vertical;
+                        state.is_from_style_or_reset = false;
+                    }
+                    None => {
+                        *cur_state = Some(InlineFontState {
+                            font_name: canonical,
+                            is_vertical,
+                            weight: base_style.map(|b| b.weight).unwrap_or_default(),
+                            is_italic: base_style.is_some_and(|b| b.is_italic),
+                            encoding: base_style.map(|b| b.encoding).unwrap_or(1),
+                            is_from_style_or_reset: false,
+                        });
+                    }
+                }
             }
             index += 2 + consumed;
             continue;
         }
 
+        if let Some((fe_arg, consumed)) = parse_fe_command(command) {
+            let trimmed = fe_arg.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                if let (Some(state), Some(base)) = (cur_state.as_mut(), base_style) {
+                    state.encoding = base.encoding;
+                }
+            } else if let Ok(enc) = trimmed.parse::<i32>() {
+                if is_valid_ass_encoding(enc) {
+                    if let Some(state) = cur_state.as_mut() {
+                        state.encoding = enc as u16;
+                    }
+                } else if !*reported_bad_fe {
+                    *reported_bad_fe = true;
+                    usage.warnings.push(SubtitleWarning {
+                        kind: SubtitleWarningKind::AssSyntax,
+                        line: Some(line_no),
+                        item: format!("\\fe{trimmed}"),
+                        message: format!("Illegal \\fe charset setting '{trimmed}'"),
+                    });
+                }
+            }
+            index += consumed;
+            continue;
+        }
+
+        if let Some((p_level, consumed)) = parse_p_command(command) {
+            *drawing_level = p_level;
+            index += consumed;
+            continue;
+        }
+
+        if let Some((q_val, consumed)) = parse_q_command(command) {
+            *wrap_style = q_val;
+            index += consumed;
+            continue;
+        }
+
+        if let Some((weight_opt, consumed)) = parse_b_command(command) {
+            if let Some(state) = cur_state.as_mut() {
+                state.weight = weight_opt.unwrap_or_else(|| {
+                    base_style
+                        .map(|b| b.weight)
+                        .unwrap_or(WeightRequest::Regular)
+                });
+            }
+            index += consumed;
+            continue;
+        }
+
+        if let Some((italic_opt, consumed)) = parse_i_command(command) {
+            if let Some(state) = cur_state.as_mut() {
+                state.is_italic =
+                    italic_opt.unwrap_or_else(|| base_style.is_some_and(|b| b.is_italic));
+            }
+            index += consumed;
+            continue;
+        }
+
         if starts_with_ci(command, "r") {
-            let (style_name, consumed) = read_command_argument(&command[1..]);
-            let trimmed = style_name.trim();
+            let (style_arg, consumed) = read_command_argument(&command[1..]);
+            let trimmed = style_arg.trim();
             if trimmed.is_empty() {
-                add_style_font(original_style, style_fonts, usage);
-            } else if style_fonts.contains_key(&style_key(trimmed))
-                || !is_vsfiltermod_r_tag(trimmed)
+                *cur_state = base_style.map(InlineFontState::from_style);
+                pending_transforms.clear();
+            } else if style_defs.contains_key(&style_key(trimmed)) || !is_vsfiltermod_r_tag(trimmed)
             {
-                add_style_font(trimmed, style_fonts, usage);
+                let resolved =
+                    resolve_style_ref(trimmed, line_no, style_defs, usage, missing_style_lines)
+                        .or(base_style);
+                *cur_state = resolved.map(InlineFontState::from_style);
+                pending_transforms.clear();
             }
             index += 1 + consumed;
             continue;
         }
+    }
+}
+
+fn confirm_state_usage(
+    state: &InlineFontState,
+    rendered_text: &str,
+    line_no: usize,
+    usage: &mut SubtitleFontUsage,
+    context_map: &mut BTreeMap<(String, bool, u16, bool), FontUsageContext>,
+) {
+    let canonical_font = insert_or_get_ci(&mut usage.required_fonts, &state.font_name);
+    if !state.is_from_style_or_reset {
+        insert_ci(&mut usage.inline_fonts, canonical_font.clone());
+    }
+
+    let spec = FontSpecRequest {
+        font_name: canonical_font.clone(),
+        weight: state.weight,
+        is_italic: state.is_italic,
+    };
+    usage.required_specs.insert(spec.clone());
+
+    let norm_key = normalize_font_name(&canonical_font);
+    context_map
+        .entry((
+            norm_key,
+            state.is_vertical,
+            state.encoding,
+            state.is_from_style_or_reset,
+        ))
+        .or_insert_with(|| FontUsageContext {
+            font_name: canonical_font.clone(),
+            is_vertical: state.is_vertical,
+            encoding: state.encoding,
+            is_from_style_or_reset: state.is_from_style_or_reset,
+            first_line: line_no,
+        });
+
+    let char_entries = usage.spec_chars.entry(spec).or_default();
+    for ch in rendered_text.chars() {
+        if !ch.is_whitespace() {
+            char_entries.entry(ch).or_default().insert(line_no);
+        }
+    }
+}
+
+fn resolve_style_ref<'a>(
+    raw_style_name: &str,
+    line_no: usize,
+    style_defs: &'a BTreeMap<String, StyleFontDef>,
+    usage: &mut SubtitleFontUsage,
+    missing_style_lines: &mut BTreeMap<String, BTreeSet<usize>>,
+) -> Option<&'a StyleFontDef> {
+    let trimmed = raw_style_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let key = style_key(trimmed);
+    if let Some(def) = style_defs.get(&key) {
+        return Some(def);
+    }
+
+    insert_ci(&mut usage.missing_styles, trimmed.to_owned());
+    let canonical_missing = usage
+        .missing_styles
+        .iter()
+        .find(|s| s.eq_ignore_ascii_case(trimmed))
+        .cloned()
+        .unwrap_or_else(|| trimmed.to_owned());
+    missing_style_lines
+        .entry(canonical_missing)
+        .or_default()
+        .insert(line_no);
+
+    style_defs.get("default")
+}
+
+fn find_complete_override_block(text: &str) -> Option<(usize, usize)> {
+    let open = text.find('{')?;
+    let close_rel = text[open + 1..].find('}')?;
+    Some((open, open + 1 + close_rel))
+}
+
+fn decode_ass_text_escapes(segment: &str, wrap_style: u8) -> String {
+    if !segment.contains('\\') {
+        return segment.to_owned();
+    }
+
+    let mut out = String::with_capacity(segment.len());
+    let mut chars = segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('N') => {
+                    chars.next();
+                }
+                Some('n') => {
+                    chars.next();
+                    if wrap_style != 2 {
+                        out.push(' ');
+                    }
+                }
+                Some('h') => {
+                    chars.next();
+                    out.push('\u{00A0}');
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn has_srt_override_residue(text: &str) -> bool {
+    contains_ci_ascii(text, " face=")
+        || contains_ci_ascii(text, "<b>")
+        || contains_ci_ascii(text, "<i>")
+}
+
+fn has_non_ascii_in_override_block(block: &str) -> bool {
+    let Some(first_slash) = block.find('\\') else {
+        // Pure comment block `{comment without backslash}` is legal in Aegisub/ASS.
+        return false;
+    };
+    let stripped = strip_text_bearing_tags(&block[first_slash..]);
+    !stripped.is_ascii()
+}
+
+fn strip_text_bearing_tags(tags: &str) -> String {
+    let mut out = String::with_capacity(tags.len());
+    let mut idx = 0usize;
+
+    while let Some(rel_slash) = tags[idx..].find('\\') {
+        out.push_str(&tags[idx..idx + rel_slash]);
+        idx += rel_slash + 1;
+        let rest = &tags[idx..];
+        let trimmed = rest.trim_start();
+        let ws_len = rest.len() - trimmed.len();
+        idx += ws_len;
+
+        if let Some((inner, consumed)) = parse_transform_block(trimmed) {
+            out.push_str("\\t(");
+            out.push_str(&strip_text_bearing_tags(inner));
+            out.push(')');
+            idx += consumed;
+            continue;
+        }
+
+        if starts_with_ci(trimmed, "fn") {
+            let (_, consumed) = read_command_argument(&trimmed[2..]);
+            out.push_str("\\fn");
+            idx += 2 + consumed;
+            continue;
+        }
+
+        if starts_with_ci(trimmed, "r") && !is_vsfiltermod_r_tag(trimmed[1..].trim()) {
+            let (_, consumed) = read_command_argument(&trimmed[1..]);
+            out.push_str("\\r");
+            idx += 1 + consumed;
+            continue;
+        }
+
+        out.push('\\');
+    }
+
+    out.push_str(&tags[idx..]);
+    out
+}
+
+fn parse_fe_command(command: &str) -> Option<(&str, usize)> {
+    if !starts_with_ci(command, "fe") {
+        return None;
+    }
+    let (arg, consumed) = read_command_argument(&command[2..]);
+    let trimmed = arg.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch == '-' || ch == '+')
+    {
+        Some((arg, 2 + consumed))
+    } else {
+        None
+    }
+}
+
+fn parse_p_command(command: &str) -> Option<(u32, usize)> {
+    let first = command.chars().next()?;
+    if !matches!(first, 'p' | 'P') {
+        return None;
+    }
+    let (arg, consumed) = read_command_argument(&command[1..]);
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Some((0, 1 + consumed));
+    }
+    if trimmed.chars().all(|ch| ch.is_ascii_digit())
+        && let Ok(level) = trimmed.parse::<u32>()
+    {
+        return Some((level, 1 + consumed));
+    }
+    None
+}
+
+fn parse_q_command(command: &str) -> Option<(u8, usize)> {
+    let first = command.chars().next()?;
+    if !matches!(first, 'q' | 'Q') {
+        return None;
+    }
+    let (arg, consumed) = read_command_argument(&command[1..]);
+    let trimmed = arg.trim();
+    if let Ok(q) = trimmed.parse::<u8>()
+        && q <= 3
+    {
+        return Some((q, 1 + consumed));
+    }
+    None
+}
+
+fn parse_b_command(command: &str) -> Option<(Option<WeightRequest>, usize)> {
+    let first = command.chars().next()?;
+    if !matches!(first, 'b' | 'B') {
+        return None;
+    }
+    // Avoid matching \bord, \blur, \be
+    if command[1..]
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let (arg, consumed) = read_command_argument(&command[1..]);
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Some((None, 1 + consumed));
+    }
+    let num_len = trimmed
+        .chars()
+        .enumerate()
+        .take_while(|&(i, ch)| ch.is_ascii_digit() || (i == 0 && (ch == '-' || ch == '+')))
+        .map(|(_, ch)| ch.len_utf8())
+        .sum::<usize>();
+    if num_len == 0 {
+        return None;
+    }
+    let val = trimmed[..num_len].parse::<i32>().ok()?;
+    let req = match val {
+        0 => WeightRequest::Regular,
+        1 | -1 => WeightRequest::Bold,
+        w if (2..=1000).contains(&w) => WeightRequest::Numeric(w as u16),
+        _ => return Some((None, 1 + consumed)),
+    };
+    Some((Some(req), 1 + consumed))
+}
+
+fn parse_i_command(command: &str) -> Option<(Option<bool>, usize)> {
+    let first = command.chars().next()?;
+    if !matches!(first, 'i' | 'I') {
+        return None;
+    }
+    // Avoid matching \iclip
+    if command[1..]
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let (arg, consumed) = read_command_argument(&command[1..]);
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Some((None, 1 + consumed));
+    }
+    let digits_len = trimmed
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit() || *ch == '-')
+        .map(char::len_utf8)
+        .sum::<usize>();
+    if digits_len == 0 {
+        return None;
+    }
+    match trimmed[..digits_len].parse::<i32>().ok()? {
+        0 => Some((Some(false), 1 + consumed)),
+        1 | -1 => Some((Some(true), 1 + consumed)),
+        _ => Some((None, 1 + consumed)),
     }
 }
 
@@ -238,38 +924,14 @@ fn read_command_argument(value: &str) -> (&str, usize) {
     }
 }
 
-fn add_style_font(
-    style_name: &str,
-    style_fonts: &BTreeMap<String, String>,
-    usage: &mut SubtitleFontUsage,
-) {
-    let style_name = style_name.trim();
-
-    if style_name.is_empty() {
-        return;
-    }
-
-    if let Some(font_name) = style_fonts.get(&style_key(style_name)) {
-        insert_ci(&mut usage.required_fonts, font_name.clone());
-        return;
-    }
-
-    insert_ci(&mut usage.missing_styles, style_name.to_owned());
-
-    if let Some(default_font) = style_fonts.get("default") {
-        insert_ci(&mut usage.required_fonts, default_font.clone());
-    }
-}
-
-fn clean_ass_font_name(value: &str) -> Option<String> {
-    let mut value = value.trim();
-
-    if let Some(stripped) = value.strip_prefix('@') {
-        value = stripped.trim_start();
-    }
-
+fn parse_ass_font_name(value: &str) -> Option<(String, bool)> {
     let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
+    if let Some(stripped) = value.strip_prefix('@') {
+        let cleaned = stripped.trim();
+        (!cleaned.is_empty()).then(|| (cleaned.to_owned(), true))
+    } else {
+        (!value.is_empty()).then(|| (value.to_owned(), false))
+    }
 }
 
 fn style_key(value: &str) -> String {
@@ -286,6 +948,13 @@ fn starts_with_ci(value: &str, prefix: &str) -> bool {
     };
 
     actual_prefix.eq_ignore_ascii_case(prefix)
+}
+
+fn contains_ci_ascii(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn extend_ci(target: &mut BTreeSet<String>, source: &BTreeSet<String>) {
@@ -309,6 +978,27 @@ fn declared_but_unused_fonts(
     unused_fonts
 }
 
+fn canonicalize_font_casing(existing_set: &BTreeSet<String>, candidate: &str) -> String {
+    if let Some(existing) = existing_set
+        .iter()
+        .find(|item| item.eq_ignore_ascii_case(candidate))
+    {
+        existing.clone()
+    } else {
+        candidate.to_owned()
+    }
+}
+
+fn insert_or_get_ci(target: &mut BTreeSet<String>, value: &str) -> String {
+    if let Some(existing) = target.iter().find(|item| item.eq_ignore_ascii_case(value)) {
+        existing.clone()
+    } else {
+        let owned = value.to_owned();
+        target.insert(owned.clone());
+        owned
+    }
+}
+
 fn insert_ci(target: &mut BTreeSet<String>, value: String) {
     if !target
         .iter()
@@ -322,6 +1012,20 @@ fn contains_ci(values: &BTreeSet<String>, value: &str) -> bool {
     values
         .iter()
         .any(|existing| existing.eq_ignore_ascii_case(value))
+}
+
+fn format_line_list(lines: &BTreeSet<usize>, limit: usize) -> String {
+    let shown = lines
+        .iter()
+        .take(limit)
+        .map(|l| format!("#{l}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if lines.len() > limit {
+        format!("{shown}, ... (+{} more)", lines.len() - limit)
+    } else {
+        shown
+    }
 }
 
 #[cfg(test)]
@@ -393,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_style_falls_back_to_default_font() {
+    fn unknown_style_falls_back_to_default_font_and_emits_warning() {
         let usage = analyze_ass_text(concat!(
             "[V4+ Styles]\n",
             "Format: Name, Fontname\n",
@@ -406,6 +1110,12 @@ mod tests {
         assert!(usage.missing_styles.contains("Missing"));
         assert!(usage.required_fonts.contains("Arial"));
         assert!(usage.declared_but_unused_fonts.is_empty());
+        assert!(
+            usage
+                .warnings
+                .iter()
+                .any(|w| w.kind == SubtitleWarningKind::UndefinedStyle && w.item == "Missing")
+        );
     }
 
     #[test]
@@ -418,7 +1128,7 @@ mod tests {
             "[Events]\n",
             "Format: Style, Text\n",
             "Dialogue: Default,{\\t(0,500,\\fnFancy Sans)\\t(0,500,\\rAlt)}hi ",
-            "{\\t(0,500,\\fnFont (Bold))}{\\fnTop (Regular)}\n",
+            "{\\t(0,500,\\fnFont (Bold))}mid {\\fnTop (Regular)}end\n",
         ));
 
         assert!(usage.required_fonts.contains("Arial"));
@@ -460,5 +1170,77 @@ mod tests {
 
         assert!(usage.missing_styles.is_empty());
         assert!(usage.required_fonts.contains("Arial"));
+    }
+
+    #[test]
+    fn lazy_state_machine_skips_fn0_drawing_zero_duration_and_overridden_styles() {
+        let usage = analyze_ass_text(concat!(
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,Arial\n",
+            "Style: DrawOnly,Impact\n",
+            "Style: EmptyOnly,Georgia\n",
+            "Style: ZeroDur,Tahoma\n",
+            "Style: OverriddenStyle,Courier New\n",
+            "[Events]\n",
+            "Format: Start, End, Style, Text\n",
+            "Dialogue: 0:00:00.00,0:00:02.00,DrawOnly,{\\pos(100,200)\\p1}m 0 0 l 100 0 100 100 0 100{\\p0}\n",
+            "Dialogue: 0:00:00.00,0:00:02.00,EmptyOnly,{\\fad(100,100)}\\N\n",
+            "Dialogue: 0:00:05.00,0:00:05.00,ZeroDur,Invisible zero duration\n",
+            "Dialogue: 0:00:02.00,0:00:04.00,OverriddenStyle,{\\fnSkipped\\fnRealInline}Hi{\\fn0}Back{\\fnTrailingUnused}\n",
+        ));
+
+        assert!(usage.required_fonts.contains("RealInline"));
+        assert!(usage.required_fonts.contains("Courier New")); // restored by \fn0 before "Back"
+        assert!(!usage.required_fonts.contains("0"));
+        assert!(!usage.required_fonts.contains("Impact"));
+        assert!(!usage.required_fonts.contains("Georgia"));
+        assert!(!usage.required_fonts.contains("Tahoma"));
+        assert!(!usage.required_fonts.contains("Skipped"));
+        assert!(!usage.required_fonts.contains("TrailingUnused"));
+        assert!(usage.declared_but_unused_fonts.contains("Impact"));
+        assert!(usage.declared_but_unused_fonts.contains("Georgia"));
+        assert!(usage.declared_but_unused_fonts.contains("Tahoma"));
+    }
+
+    #[test]
+    fn detects_srt_residue_bad_fe_and_fullwidth_override_tags() {
+        let usage = analyze_ass_text(concat!(
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,微软雅黑\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Default,<i>srt italic</i>\n",
+            "Dialogue: Default,{\\fe999\\fn微软雅黑}ok tag\n",
+            "Dialogue: Default,{\\pos（100，200）}bad fullwidth parens\n",
+        ));
+
+        assert!(
+            usage
+                .warnings
+                .iter()
+                .any(|w| w.kind == SubtitleWarningKind::TagResidue && w.line == Some(6))
+        );
+        assert!(
+            usage
+                .warnings
+                .iter()
+                .any(|w| w.kind == SubtitleWarningKind::AssSyntax && w.line == Some(7))
+        );
+        // Line 7 had Chinese in \fn微软雅黑, which MUST NOT trigger fullwidth override warning!
+        assert!(
+            !usage
+                .warnings
+                .iter()
+                .any(|w| w.kind == SubtitleWarningKind::TagResidue && w.line == Some(7))
+        );
+        // Line 8 had fullwidth parens/comma in \pos（100，200）, which MUST trigger warning!
+        assert!(
+            usage
+                .warnings
+                .iter()
+                .any(|w| w.kind == SubtitleWarningKind::TagResidue && w.line == Some(8))
+        );
     }
 }

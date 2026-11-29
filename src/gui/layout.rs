@@ -27,6 +27,10 @@ pub(super) fn row_colors(kind: RowKind, row_index: usize) -> (w::COLORREF, w::CO
             w::COLORREF::from_rgb(0x9A, 0x34, 0x12),
             w::COLORREF::from_rgb(0xFF, 0xF8, 0xEB),
         ),
+        RowKind::Warning => (
+            w::COLORREF::from_rgb(0x59, 0x25, 0xDC),
+            w::COLORREF::from_rgb(0xF4, 0xF3, 0xFF),
+        ),
         RowKind::SystemSkipped => (w::COLORREF::from_rgb(0x34, 0x40, 0x54), zebra),
         RowKind::Unused => (w::COLORREF::from_rgb(0x66, 0x70, 0x85), zebra),
         RowKind::Info => (w::COLORREF::from_rgb(0x1D, 0x29, 0x39), zebra),

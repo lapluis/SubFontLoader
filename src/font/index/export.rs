@@ -270,6 +270,7 @@ mod tests {
                 file_size: 100,
                 modified_at: 200,
                 extension: "ttf".to_owned(),
+                faces: Vec::new(),
                 names: vec![FontNameRecord {
                     face_index: 0,
                     name_id: 1,

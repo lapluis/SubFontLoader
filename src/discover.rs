@@ -103,7 +103,7 @@ pub fn is_supported_font(path: &Path) -> bool {
 
     matches!(
         extension.to_ascii_lowercase().as_str(),
-        "ttf" | "otf" | "ttc"
+        "ttf" | "otf" | "ttc" | "otc"
     )
 }
 
@@ -199,7 +199,7 @@ pub fn prepare_direct_font_archive(archive_path: &Path) -> Result<PreparedDirect
 
     if paths.is_empty() {
         bail!(
-            "font archive {} contains no supported font files (.ttf, .otf, .ttc)",
+            "font archive {} contains no supported font files (.ttf, .otf, .ttc, .otc)",
             archive_path.display()
         );
     }
@@ -373,20 +373,29 @@ mod tests {
         let temp_dir = tempfile::tempdir()?;
         let font_a = temp_dir.path().join("A.ttf");
         let font_b = temp_dir.path().join("B.otf");
+        let font_c = temp_dir.path().join("C.otc");
         let font_archive = temp_dir.path().join("Show [Fonts].zip");
         let sub_archive = temp_dir.path().join("Show [Subs].zip");
         let sub_file = temp_dir.path().join("ep01.ass");
 
-        for path in [&font_a, &font_b, &font_archive, &sub_archive, &sub_file] {
+        for path in [
+            &font_a,
+            &font_b,
+            &font_c,
+            &font_archive,
+            &sub_archive,
+            &sub_file,
+        ] {
             fs::write(path, b"dummy")?;
         }
 
+        assert!(is_supported_font(&font_c));
         assert_eq!(
             classify_dropped_inputs(std::slice::from_ref(&font_a)),
             DroppedInputKind::FontFiles
         );
         assert_eq!(
-            classify_dropped_inputs(&[font_a.clone(), font_b]),
+            classify_dropped_inputs(&[font_a.clone(), font_b, font_c]),
             DroppedInputKind::FontFiles
         );
         assert_eq!(

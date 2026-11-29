@@ -6,6 +6,7 @@ use std::{
 use crate::{
     font::index::ResolveReport,
     font_loader::{FailedFont, LoadSummary},
+    service::CheckWarning,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -14,6 +15,7 @@ pub enum ResultFilter {
     All,
     Loaded,
     Missing,
+    Warnings,
     Failed,
     SystemSkipped,
     Unused,
@@ -23,6 +25,7 @@ pub enum ResultFilter {
 pub enum RowKind {
     Loaded,
     Missing,
+    Warning,
     Failed,
     SystemSkipped,
     Unused,
@@ -50,6 +53,7 @@ pub struct SubtitleLoadView {
     pub local_groups: Vec<LocalFontGroup>,
     pub failed_local_fonts: Vec<FailedLocalFont>,
     pub failed_subtitle_files: Vec<String>,
+    pub check_warnings: Vec<CheckWarning>,
     pub declared_but_unused_aliases: Vec<String>,
     pub system_aliases: Vec<String>,
     pub missing_aliases: Vec<String>,
@@ -124,6 +128,7 @@ impl SubtitleLoadView {
             local_groups,
             failed_local_fonts,
             failed_subtitle_files: Vec::new(),
+            check_warnings: Vec::new(),
             declared_but_unused_aliases,
             system_aliases,
             missing_aliases,
@@ -159,6 +164,10 @@ impl SubtitleLoadView {
         }
     }
 
+    pub fn warning_count(&self) -> usize {
+        self.check_warnings.len()
+    }
+
     pub fn render_text(&self) -> String {
         let mut output = String::new();
 
@@ -179,6 +188,12 @@ impl SubtitleLoadView {
                     "Failed subtitle files: {}",
                     self.failed_subtitle_files.len()
                 ),
+            );
+        }
+        if !self.check_warnings.is_empty() {
+            push_line(
+                &mut output,
+                format!("Warnings: {}", self.check_warnings.len()),
             );
         }
         push_line(
@@ -242,6 +257,27 @@ impl SubtitleLoadView {
             output.push('\n');
         }
 
+        if !self.check_warnings.is_empty() {
+            push_line(&mut output, "[WARNINGS]".to_owned());
+            for warn in &self.check_warnings {
+                if warn.location == "—" || warn.location.is_empty() {
+                    push_line(
+                        &mut output,
+                        format!("- [{}] {}: {}", warn.status, warn.item, warn.detail),
+                    );
+                } else {
+                    push_line(
+                        &mut output,
+                        format!(
+                            "- [{}] {}: {} ({})",
+                            warn.status, warn.item, warn.detail, warn.location
+                        ),
+                    );
+                }
+            }
+            output.push('\n');
+        }
+
         push_line(&mut output, "[SYSTEM SKIPPED]".to_owned());
         for alias in &self.system_aliases {
             push_line(&mut output, format!("- {alias}"));
@@ -269,6 +305,7 @@ impl SubtitleLoadView {
     pub fn total_row_count(&self) -> usize {
         self.loaded_local_font_count
             + self.missing_alias_count
+            + self.warning_count()
             + self.failed_total_count()
             + self.skipped_system_alias_count
             + self.declared_but_unused_alias_count
@@ -279,6 +316,7 @@ impl SubtitleLoadView {
             ResultFilter::All => self.total_row_count(),
             ResultFilter::Loaded => self.loaded_local_font_count,
             ResultFilter::Missing => self.missing_alias_count,
+            ResultFilter::Warnings => self.warning_count(),
             ResultFilter::Failed => self.failed_total_count(),
             ResultFilter::SystemSkipped => self.skipped_system_alias_count,
             ResultFilter::Unused => self.declared_but_unused_alias_count,
@@ -293,6 +331,10 @@ impl SubtitleLoadView {
         let failed = self.failed_total_count();
         if failed > 0 {
             parts.push(format!("{failed} failed"));
+        }
+        let warnings = self.warning_count();
+        if warnings > 0 {
+            parts.push(format!("{warnings} warning(s)"));
         }
 
         if self.subtitle_count == 0 && self.required_alias_count == 0 {
@@ -363,6 +405,18 @@ impl SubtitleLoadView {
             }
         }
 
+        if matches!(filter, ResultFilter::All | ResultFilter::Warnings) {
+            for warn in &self.check_warnings {
+                rows.push(ResultRow {
+                    kind: RowKind::Warning,
+                    status: warn.status.clone(),
+                    item: warn.item.clone(),
+                    detail: collapse_single_line(&warn.detail),
+                    location: warn.location.clone(),
+                });
+            }
+        }
+
         if matches!(filter, ResultFilter::All | ResultFilter::Loaded) {
             for group in &self.local_groups {
                 rows.push(ResultRow {
@@ -413,6 +467,7 @@ pub fn overview_rows(
     if let Some((kind, message)) = notice {
         let status = match kind {
             RowKind::Failed => "Error",
+            RowKind::Warning => "Warning",
             _ => "Notice",
         };
         rows.push(ResultRow {
@@ -435,7 +490,7 @@ pub fn overview_rows(
         kind: RowKind::Info,
         status: "Tip".to_owned(),
         item: "Drag & Drop Subtitles or Fonts".to_owned(),
-        detail: "Drop .ass/.ssa/archives to resolve, or drop .ttf/.otf/.ttc or *[Fonts] archive to load directly".to_owned(),
+        detail: "Drop .ass/.ssa/archives to resolve, or drop .ttf/.otf/.ttc/.otc or *[Fonts] archive to load directly".to_owned(),
         location: "Auto-detects input type".to_owned(),
     });
     rows.push(ResultRow {
@@ -479,6 +534,7 @@ mod tests {
     use super::SubtitleLoadView;
     use crate::{
         font::index::{FontMatch, ResolveReport, ResolvedFont},
+        service::{CheckWarning, CheckWarningKind},
         session::{FailedFont, LoadSummary, LoadedFont},
     };
     use std::path::{Path, PathBuf};
@@ -504,6 +560,7 @@ mod tests {
             ],
             missing: vec!["Missing Serif".to_owned()],
             unique_font_paths: vec![loaded_path.clone(), failed_path.clone()],
+            ..Default::default()
         };
         let load_summary = LoadSummary {
             loaded: vec![LoadedFont { path: loaded_path }],
@@ -563,6 +620,7 @@ mod tests {
             ],
             missing: Vec::new(),
             unique_font_paths: vec![loaded_path.clone(), failed_path.clone()],
+            ..Default::default()
         };
         let load_summary = LoadSummary {
             loaded: vec![LoadedFont { path: loaded_path }],
@@ -589,16 +647,27 @@ mod tests {
     }
 
     #[test]
-    fn render_text_lists_failed_subtitle_files() {
+    fn render_text_lists_failed_subtitle_files_and_warnings() {
         let view = SubtitleLoadView {
             failed_subtitle_files: vec!["bad.ass: failed to read bad.ass".to_owned()],
+            check_warnings: vec![CheckWarning {
+                kind: CheckWarningKind::UndefinedStyle,
+                status: "Undefined Style".to_owned(),
+                item: "OP".to_owned(),
+                detail: "Style 'OP' is not defined".to_owned(),
+                location: "ep01.ass#12".to_owned(),
+            }],
             ..Default::default()
         };
 
         let rendered = view.render_text();
 
         assert!(rendered.contains("Failed subtitle files: 1\n"));
+        assert!(rendered.contains("Warnings: 1\n"));
         assert!(rendered.contains("[SUBTITLE FILES FAILED]\n- bad.ass: failed to read bad.ass\n"));
+        assert!(rendered.contains(
+            "[WARNINGS]\n- [Undefined Style] OP: Style 'OP' is not defined (ep01.ass#12)\n"
+        ));
     }
 
     #[test]
@@ -618,6 +687,7 @@ mod tests {
             ],
             missing: vec!["Missing Sans".to_owned()],
             unique_font_paths: vec![loaded_path.clone(), failed_path.clone()],
+            ..Default::default()
         };
         let load_summary = LoadSummary {
             loaded: vec![LoadedFont { path: loaded_path }],
@@ -637,27 +707,37 @@ mod tests {
         );
         view.failed_subtitle_files
             .push("dir/bad.ass: invalid header".to_owned());
+        view.check_warnings.push(CheckWarning {
+            kind: CheckWarningKind::MissingGlyphs,
+            status: "Missing Chars".to_owned(),
+            item: "Alpha Family".to_owned(),
+            detail: "Lack of 1 character(s): 「♪」".to_owned(),
+            location: "Fonts/Alpha.ttf".to_owned(),
+        });
 
         let all_rows = view.rows(super::ResultFilter::All);
-        assert_eq!(all_rows.len(), 6);
+        assert_eq!(all_rows.len(), 7);
         assert_eq!(all_rows[0].status, "Load Failed");
         assert_eq!(all_rows[0].detail, "line 1 line 2");
         assert_eq!(all_rows[1].status, "Subtitle Error");
         assert_eq!(all_rows[1].item, "bad.ass");
         assert_eq!(all_rows[2].status, "Missing");
-        assert_eq!(all_rows[3].status, "Loaded");
-        assert_eq!(all_rows[4].status, "System");
-        assert_eq!(all_rows[5].status, "Unused");
+        assert_eq!(all_rows[3].status, "Missing Chars");
+        assert_eq!(all_rows[4].status, "Loaded");
+        assert_eq!(all_rows[5].status, "System");
+        assert_eq!(all_rows[6].status, "Unused");
 
-        assert_eq!(view.count_for_filter(super::ResultFilter::All), 6);
+        assert_eq!(view.count_for_filter(super::ResultFilter::All), 7);
         assert_eq!(view.count_for_filter(super::ResultFilter::Failed), 2);
         assert_eq!(view.count_for_filter(super::ResultFilter::Missing), 1);
+        assert_eq!(view.count_for_filter(super::ResultFilter::Warnings), 1);
         assert_eq!(view.count_for_filter(super::ResultFilter::Loaded), 1);
         assert_eq!(view.count_for_filter(super::ResultFilter::SystemSkipped), 1);
         assert_eq!(view.count_for_filter(super::ResultFilter::Unused), 1);
-        assert_eq!(view.rows(super::ResultFilter::Missing).len(), 1);
+        assert_eq!(view.rows(super::ResultFilter::Warnings).len(), 1);
         assert!(view.summary_banner().contains("1 local loaded"));
         assert!(view.summary_banner().contains("2 failed"));
+        assert!(view.summary_banner().contains("1 warning(s)"));
     }
 
     #[test]
@@ -689,7 +769,11 @@ mod tests {
             canonical_path: path.to_path_buf(),
             face_index: 0,
             weight_class: None,
+            is_bold: false,
             is_italic: false,
+            num_glyphs: 0,
+            font_revision: 0,
+            modified_at: 0,
         }
     }
 }

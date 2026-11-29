@@ -78,7 +78,8 @@ impl AppState {
     pub fn banner_text(&self) -> String {
         match &self.load_status {
             LoadStatus::AnalyzingSubtitles => {
-                "Analyzing subtitle files and resolving required fonts...".to_owned()
+                "Analyzing subtitle files, checking rules, and resolving required fonts..."
+                    .to_owned()
             }
             LoadStatus::LoadingFonts => "Checking and loading font files...".to_owned(),
             LoadStatus::Loaded(view) => view.summary_banner(),
@@ -115,8 +116,19 @@ impl AppState {
             IndexStatus::Ready {
                 scanned_files,
                 indexed_files,
+                failed_files,
+                unavailable_files,
                 ..
-            } => format!("{indexed_files} indexed / {scanned_files} discovered font file(s)"),
+            } => {
+                let mut label =
+                    format!("{indexed_files} indexed / {scanned_files} discovered font file(s)");
+                if *failed_files > 0 || *unavailable_files > 0 {
+                    label.push_str(&format!(
+                        " ({failed_files} parse warning(s), {unavailable_files} unavailable)"
+                    ));
+                }
+                label
+            }
             IndexStatus::Failed(error) => {
                 format!("Index failed: {}", collapse_single_line(error))
             }
@@ -182,6 +194,8 @@ pub enum IndexStatus {
         font_root: PathBuf,
         scanned_files: usize,
         indexed_files: usize,
+        failed_files: usize,
+        unavailable_files: usize,
     },
     Updating {
         processed_files: usize,
@@ -235,11 +249,14 @@ impl IndexStatus {
             _ => None,
         }
     }
+
     pub fn from_summary(summary: &ScanSummary) -> Self {
         Self::Ready {
             font_root: summary.root.clone(),
             scanned_files: summary.scanned_files,
             indexed_files: summary.indexed_files,
+            failed_files: summary.failed_files,
+            unavailable_files: summary.unavailable_files,
         }
     }
 
@@ -323,12 +340,26 @@ impl IndexStatus {
                 font_root,
                 scanned_files,
                 indexed_files,
-            } => format!(
-                "Index ready: {} available file(s), {} indexed file(s) under {}",
-                scanned_files,
-                indexed_files,
-                font_root.display()
-            ),
+                failed_files,
+                ..
+            } => {
+                if *failed_files > 0 {
+                    format!(
+                        "Index ready: {} available, {} indexed ({} failed) under {}",
+                        scanned_files,
+                        indexed_files,
+                        failed_files,
+                        font_root.display()
+                    )
+                } else {
+                    format!(
+                        "Index ready: {} available file(s), {} indexed file(s) under {}",
+                        scanned_files,
+                        indexed_files,
+                        font_root.display()
+                    )
+                }
+            }
             Self::Updating {
                 processed_files,
                 total_files,
@@ -360,21 +391,25 @@ impl LoadStatus {
             Self::Idle => "Load status: idle".to_owned(),
             Self::AnalyzingSubtitles => "Load status: analyzing subtitles".to_owned(),
             Self::LoadingFonts => "Load status: loading fonts".to_owned(),
-            Self::Loaded(view) if view.failed_local_font_count > 0 => format!(
-                "Load complete: {} local, {} failed, {} system skipped, {} missing, {} declared unused",
-                view.loaded_local_font_count,
-                view.failed_local_font_count,
-                view.skipped_system_alias_count,
-                view.missing_alias_count,
-                view.declared_but_unused_alias_count
-            ),
-            Self::Loaded(view) => format!(
-                "Load complete: {} local, {} system skipped, {} missing, {} declared unused",
-                view.loaded_local_font_count,
-                view.skipped_system_alias_count,
-                view.missing_alias_count,
-                view.declared_but_unused_alias_count
-            ),
+            Self::Loaded(view) => {
+                let mut parts = vec![format!("{} local", view.loaded_local_font_count)];
+                if view.failed_local_font_count > 0 {
+                    parts.push(format!("{} failed", view.failed_local_font_count));
+                }
+                if view.warning_count() > 0 {
+                    parts.push(format!("{} warnings", view.warning_count()));
+                }
+                parts.push(format!(
+                    "{} system skipped",
+                    view.skipped_system_alias_count
+                ));
+                parts.push(format!("{} missing", view.missing_alias_count));
+                parts.push(format!(
+                    "{} declared unused",
+                    view.declared_but_unused_alias_count
+                ));
+                format!("Load complete: {}", parts.join(", "))
+            }
             Self::UnloadFailed(error) => format!("Unload failed: {error}"),
             Self::Failed(error) => format!("Load failed: {error}"),
         }

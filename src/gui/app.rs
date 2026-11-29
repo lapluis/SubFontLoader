@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Context, Result};
 use winsafe::{self as w, co, gui, prelude::*};
 
-use crate::{discover, font::index::FontIndexInspection, font_loader::FontSession};
+use crate::{
+    discover, font::index::FontIndexInspection, font_loader::FontSession,
+    service::SubtitleResolveOptions,
+};
 
 use super::{
     commands,
@@ -80,10 +83,12 @@ struct MainWindow {
     auto_index_chk: gui::CheckBox,
     auto_load_chk: gui::CheckBox,
     avoid_sys_chk: gui::CheckBox,
+    check_glyphs_chk: gui::CheckBox,
     banner_lbl: gui::Label,
     filter_all_btn: gui::Button,
     filter_loaded_btn: gui::Button,
     filter_missing_btn: gui::Button,
+    filter_warnings_btn: gui::Button,
     filter_failed_btn: gui::Button,
     filter_skipped_btn: gui::Button,
     filter_unused_btn: gui::Button,
@@ -98,12 +103,13 @@ impl MainWindow {
         state: Arc<Mutex<AppState>>,
         startup_inputs: Vec<PathBuf>,
     ) -> w::AnyResult<i32> {
-        let (auto_index, auto_load, avoid_system) = {
+        let (auto_index, auto_load, avoid_system, check_glyphs) = {
             let state = state.lock().unwrap();
             (
                 state.config.auto_index_on_startup,
                 state.config.auto_load_startup_subtitles,
                 state.config.avoid_system_fonts,
+                state.config.check_missing_glyphs,
             )
         };
 
@@ -191,15 +197,23 @@ impl MainWindow {
         );
 
         let _opts_lbl = label(&wnd, commands::LBL_OPTIONS, 16, 87, 82);
-        let auto_index_chk = check_box(&wnd, commands::CHK_AUTO_INDEX, 102, 85, 185, auto_index);
-        let auto_load_chk = check_box(&wnd, commands::CHK_AUTO_LOAD_SUBS, 298, 85, 210, auto_load);
+        let auto_index_chk = check_box(&wnd, commands::CHK_AUTO_INDEX, 102, 85, 175, auto_index);
+        let auto_load_chk = check_box(&wnd, commands::CHK_AUTO_LOAD_SUBS, 285, 85, 200, auto_load);
         let avoid_sys_chk = check_box(
             &wnd,
             commands::CHK_AVOID_SYSTEM_FONTS,
-            520,
+            495,
             85,
-            210,
+            200,
             avoid_system,
+        );
+        let check_glyphs_chk = check_box(
+            &wnd,
+            commands::CHK_CHECK_MISSING_GLYPHS,
+            705,
+            85,
+            195,
+            check_glyphs,
         );
 
         let banner_lbl = gui::Label::new(
@@ -214,12 +228,13 @@ impl MainWindow {
             },
         );
 
-        let filter_all_btn = filter_button(&wnd, "All", 16, 96);
-        let filter_loaded_btn = filter_button(&wnd, "Loaded", 118, 112);
-        let filter_missing_btn = filter_button(&wnd, "Missing", 236, 112);
-        let filter_failed_btn = filter_button(&wnd, "Failed", 354, 104);
-        let filter_skipped_btn = filter_button(&wnd, "System", 464, 126);
-        let filter_unused_btn = filter_button(&wnd, "Unused", 596, 112);
+        let filter_all_btn = filter_button(&wnd, "All", 16, 86);
+        let filter_loaded_btn = filter_button(&wnd, "Loaded", 108, 108);
+        let filter_missing_btn = filter_button(&wnd, "Missing", 222, 110);
+        let filter_warnings_btn = filter_button(&wnd, "Warnings", 338, 118);
+        let filter_failed_btn = filter_button(&wnd, "Failed", 462, 104);
+        let filter_skipped_btn = filter_button(&wnd, "System", 572, 114);
+        let filter_unused_btn = filter_button(&wnd, "Unused", 692, 112);
         let view_mode_btn = button(
             &wnd,
             commands::BTN_RAW_TEXT_VIEW,
@@ -290,10 +305,12 @@ impl MainWindow {
             auto_index_chk,
             auto_load_chk,
             avoid_sys_chk,
+            check_glyphs_chk,
             banner_lbl,
             filter_all_btn,
             filter_loaded_btn,
             filter_missing_btn,
+            filter_warnings_btn,
             filter_failed_btn,
             filter_skipped_btn,
             filter_unused_btn,
@@ -398,6 +415,7 @@ impl MainWindow {
         self.bind_filter_button(&self.filter_all_btn, &state, ResultFilter::All);
         self.bind_filter_button(&self.filter_loaded_btn, &state, ResultFilter::Loaded);
         self.bind_filter_button(&self.filter_missing_btn, &state, ResultFilter::Missing);
+        self.bind_filter_button(&self.filter_warnings_btn, &state, ResultFilter::Warnings);
         self.bind_filter_button(&self.filter_failed_btn, &state, ResultFilter::Failed);
         self.bind_filter_button(
             &self.filter_skipped_btn,
@@ -432,6 +450,16 @@ impl MainWindow {
             let checked = app.avoid_sys_chk.is_checked();
             app.update_config_flag(&state_for_avoid_sys, |config| {
                 config.avoid_system_fonts = checked;
+            });
+            Ok(())
+        });
+
+        let app = self.clone();
+        let state_for_glyphs = Arc::clone(&state);
+        self.check_glyphs_chk.on().bn_clicked(move || {
+            let checked = app.check_glyphs_chk.is_checked();
+            app.update_config_flag(&state_for_glyphs, |config| {
+                config.check_missing_glyphs = checked;
             });
             Ok(())
         });
@@ -708,7 +736,11 @@ impl MainWindow {
                         inputs,
                         font_root: state.font_root.clone(),
                         db_path: state.db_path.clone(),
-                        avoid_system_fonts: state.config.avoid_system_fonts,
+                        options: SubtitleResolveOptions {
+                            avoid_system_fonts: state.config.avoid_system_fonts,
+                            check_missing_glyphs: state.config.check_missing_glyphs,
+                            skip_zero_duration_lines: state.config.skip_zero_duration_lines,
+                        },
                         current_session: state.font_session.take().unwrap_or_default(),
                     }
                 }
@@ -1072,6 +1104,11 @@ impl MainWindow {
             (&self.filter_all_btn, ResultFilter::All, "All"),
             (&self.filter_loaded_btn, ResultFilter::Loaded, "Loaded"),
             (&self.filter_missing_btn, ResultFilter::Missing, "Missing"),
+            (
+                &self.filter_warnings_btn,
+                ResultFilter::Warnings,
+                "Warnings",
+            ),
             (&self.filter_failed_btn, ResultFilter::Failed, "Failed"),
             (
                 &self.filter_skipped_btn,
@@ -1092,9 +1129,12 @@ impl MainWindow {
             .set_check(state.config.auto_load_startup_subtitles);
         self.avoid_sys_chk
             .set_check(state.config.avoid_system_fonts);
+        self.check_glyphs_chk
+            .set_check(state.config.check_missing_glyphs);
         self.auto_index_chk.hwnd().EnableWindow(idle);
         self.auto_load_chk.hwnd().EnableWindow(idle);
         self.avoid_sys_chk.hwnd().EnableWindow(idle);
+        self.check_glyphs_chk.hwnd().EnableWindow(idle);
     }
 
     fn update_progress_bar(&self, state: &AppState) {

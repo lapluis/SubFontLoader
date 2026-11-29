@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::{
     font::index::{FontIndex, FontIndexInspection, IndexProgress, ScanSummary},
     font_loader::FontSession,
-    service,
+    service::{self, SubtitleResolveOptions},
 };
 
 use super::view_model::SubtitleLoadView;
@@ -33,7 +33,7 @@ pub enum GuiTask {
         inputs: Vec<PathBuf>,
         font_root: PathBuf,
         db_path: PathBuf,
-        avoid_system_fonts: bool,
+        options: SubtitleResolveOptions,
         current_session: FontSession,
     },
     LoadDirectFontFiles {
@@ -153,14 +153,14 @@ where
             inputs,
             font_root,
             db_path,
-            avoid_system_fonts,
+            options,
             mut current_session,
         } => {
-            let outcome = service::resolve_and_load_subtitles(
+            let outcome = service::resolve_and_load_subtitles_with_options(
                 &inputs,
                 &font_root,
                 &db_path,
-                avoid_system_fonts,
+                options,
                 &mut current_session,
             )?;
             let mut view = SubtitleLoadView::from_resolve_report(
@@ -176,6 +176,7 @@ where
                 .iter()
                 .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
                 .collect();
+            view.check_warnings = outcome.check_warnings;
 
             Ok(GuiEvent::FontsLoaded {
                 view,
@@ -187,10 +188,11 @@ where
             mut current_session,
         } => {
             let outcome = service::load_direct_font_files(&paths, &mut current_session)?;
-            let view = SubtitleLoadView::from_direct_font_load(
+            let mut view = SubtitleLoadView::from_direct_font_load(
                 outcome.loaded_groups,
                 outcome.failed_fonts,
             );
+            view.check_warnings = outcome.check_warnings;
             Ok(GuiEvent::FontsLoaded {
                 view,
                 session: current_session,
@@ -201,10 +203,11 @@ where
             mut current_session,
         } => {
             let outcome = service::load_direct_font_archive(&archive_path, &mut current_session)?;
-            let view = SubtitleLoadView::from_direct_font_load(
+            let mut view = SubtitleLoadView::from_direct_font_load(
                 outcome.loaded_groups,
                 outcome.failed_fonts,
             );
+            view.check_warnings = outcome.check_warnings;
             Ok(GuiEvent::FontsLoaded {
                 view,
                 session: current_session,
@@ -326,7 +329,7 @@ mod tests {
                     "Style: Default,Unindexed Missing Font\n",
                     "[Events]\n",
                     "Format: Style, Text\n",
-                    "Dialogue: Default,hello\n",
+                    "Dialogue: UnknownStyle,hello\n",
                 )
                 .as_bytes(),
             )?;
@@ -337,7 +340,11 @@ mod tests {
             inputs: vec![zip_path],
             font_root,
             db_path,
-            avoid_system_fonts: false,
+            options: SubtitleResolveOptions {
+                avoid_system_fonts: false,
+                check_missing_glyphs: true,
+                skip_zero_duration_lines: true,
+            },
             current_session: FontSession::new(),
         });
 
@@ -348,6 +355,11 @@ mod tests {
         assert_eq!(
             view.missing_aliases,
             vec!["Unindexed Missing Font".to_owned()]
+        );
+        assert!(
+            view.check_warnings
+                .iter()
+                .any(|w| w.status == "Undefined Style" && w.item == "UnknownStyle")
         );
         Ok(())
     }

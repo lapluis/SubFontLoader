@@ -1,25 +1,45 @@
+use crate::font::style_match::WeightRequest;
+
+use super::diagnostics::{SubtitleWarning, SubtitleWarningKind, is_valid_ass_encoding};
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AssDocument {
+    pub wrap_style: u8,
+    pub subset_comments: Vec<(usize, String)>,
+    pub embedded_items: Vec<(usize, String)>,
+    pub has_embedded_fonts_section: bool,
+    pub has_embedded_graphics_section: bool,
     pub styles: Vec<AssStyle>,
     pub dialogues: Vec<AssDialogue>,
+    pub syntax_warnings: Vec<SubtitleWarning>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssStyle {
+    pub line: usize,
     pub name: String,
     pub font_name: String,
+    pub weight: WeightRequest,
+    pub is_italic: bool,
+    pub encoding: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssDialogue {
+    pub line: usize,
+    pub start: Option<String>,
+    pub end: Option<String>,
     pub style: String,
     pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
+    ScriptInfo,
     Styles,
     Events,
+    Fonts,
+    Graphics,
     Other,
 }
 
@@ -28,30 +48,76 @@ struct StyleFormat {
     field_count: usize,
     name_index: usize,
     font_name_index: usize,
+    bold_index: Option<usize>,
+    italic_index: Option<usize>,
+    encoding_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct EventFormat {
     field_count: usize,
+    start_index: Option<usize>,
+    end_index: Option<usize>,
     style_index: usize,
     text_index: usize,
 }
 
 pub fn parse_ass(text: &str) -> AssDocument {
     let mut document = AssDocument::default();
-    let mut section = Section::Other;
+    let mut section = Section::ScriptInfo;
     let mut style_format = None;
     let mut event_format = None;
 
-    for line in text.lines() {
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
         let trimmed = line.trim();
 
         if let Some(next_section) = parse_section(trimmed) {
             section = next_section;
+            match section {
+                Section::Fonts => document.has_embedded_fonts_section = true,
+                Section::Graphics => document.has_embedded_graphics_section = true,
+                _ => {}
+            }
             continue;
         }
 
         match section {
+            Section::ScriptInfo => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "; Font Subset:") {
+                    let mapping = rest.trim();
+                    if !mapping.is_empty() {
+                        document.subset_comments.push((line_no, mapping.to_owned()));
+                    }
+                    continue;
+                }
+
+                if let Some(rest) = strip_prefix_ci(trimmed, "WrapStyle:")
+                    && let Ok(ws) = rest.trim().parse::<u8>()
+                    && ws <= 3
+                {
+                    document.wrap_style = ws;
+                }
+            }
+            Section::Fonts | Section::Graphics => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "fontname:")
+                    .or_else(|| strip_prefix_ci(trimmed, "filename:"))
+                {
+                    let item_name = rest.trim();
+                    if item_name.is_empty() {
+                        document.syntax_warnings.push(SubtitleWarning {
+                            kind: SubtitleWarningKind::AssSyntax,
+                            line: Some(line_no),
+                            item: "Embedded Section".to_owned(),
+                            message: format!("Illegal empty fontname/filename: {trimmed}"),
+                        });
+                    } else {
+                        document
+                            .embedded_items
+                            .push((line_no, item_name.to_owned()));
+                    }
+                }
+            }
             Section::Styles => {
                 if let Some(rest) = strip_prefix_ci(trimmed, "Format:") {
                     style_format = parse_style_format(rest);
@@ -62,12 +128,19 @@ pub fn parse_ass(text: &str) -> AssDocument {
                     continue;
                 };
                 let Some(format) = style_format else {
+                    document.syntax_warnings.push(SubtitleWarning {
+                        kind: SubtitleWarningKind::AssSyntax,
+                        line: Some(line_no),
+                        item: "Style".to_owned(),
+                        message: "Style definition appears before Format line".to_owned(),
+                    });
                     continue;
                 };
-                let Some(style) = parse_style_line(rest, format) else {
-                    continue;
-                };
-                document.styles.push(style);
+                if let Some(style) =
+                    parse_style_line(line_no, rest, format, &mut document.syntax_warnings)
+                {
+                    document.styles.push(style);
+                }
             }
             Section::Events => {
                 if let Some(rest) = strip_prefix_ci(trimmed, "Format:") {
@@ -79,12 +152,19 @@ pub fn parse_ass(text: &str) -> AssDocument {
                     continue;
                 };
                 let Some(format) = event_format else {
+                    document.syntax_warnings.push(SubtitleWarning {
+                        kind: SubtitleWarningKind::AssSyntax,
+                        line: Some(line_no),
+                        item: "Dialogue".to_owned(),
+                        message: "Dialogue line appears before Format line".to_owned(),
+                    });
                     continue;
                 };
-                let Some(dialogue) = parse_dialogue_line(rest, format) else {
-                    continue;
-                };
-                document.dialogues.push(dialogue);
+                if let Some(dialogue) =
+                    parse_dialogue_line(line_no, rest, format, &mut document.syntax_warnings)
+                {
+                    document.dialogues.push(dialogue);
+                }
             }
             Section::Other => {}
         }
@@ -96,10 +176,18 @@ pub fn parse_ass(text: &str) -> AssDocument {
 fn parse_section(line: &str) -> Option<Section> {
     let section = line.strip_prefix('[')?.strip_suffix(']')?.trim();
 
-    if section.eq_ignore_ascii_case("V4+ Styles") || section.eq_ignore_ascii_case("V4 Styles") {
+    if section.eq_ignore_ascii_case("Script Info") {
+        Some(Section::ScriptInfo)
+    } else if section.eq_ignore_ascii_case("V4+ Styles")
+        || section.eq_ignore_ascii_case("V4 Styles")
+    {
         Some(Section::Styles)
     } else if section.eq_ignore_ascii_case("Events") {
         Some(Section::Events)
+    } else if section.eq_ignore_ascii_case("Fonts") {
+        Some(Section::Fonts)
+    } else if section.eq_ignore_ascii_case("Graphics") {
+        Some(Section::Graphics)
     } else {
         Some(Section::Other)
     }
@@ -109,40 +197,217 @@ fn parse_style_format(rest: &str) -> Option<StyleFormat> {
     let fields = parse_format_fields(rest);
     let name_index = find_field(&fields, "Name")?;
     let font_name_index = find_field(&fields, "Fontname")?;
+    let bold_index = find_field(&fields, "Bold");
+    let italic_index = find_field(&fields, "Italic");
+    let encoding_index = find_field(&fields, "Encoding");
 
     Some(StyleFormat {
         field_count: fields.len(),
         name_index,
         font_name_index,
+        bold_index,
+        italic_index,
+        encoding_index,
     })
 }
 
 fn parse_event_format(rest: &str) -> Option<EventFormat> {
     let fields = parse_format_fields(rest);
+    let start_index = find_field(&fields, "Start");
+    let end_index = find_field(&fields, "End");
     let style_index = find_field(&fields, "Style")?;
     let text_index = find_field(&fields, "Text")?;
 
     Some(EventFormat {
         field_count: fields.len(),
+        start_index,
+        end_index,
         style_index,
         text_index,
     })
 }
 
-fn parse_style_line(rest: &str, format: StyleFormat) -> Option<AssStyle> {
-    let fields = split_fields(rest, format.field_count)?;
+fn parse_style_line(
+    line_no: usize,
+    rest: &str,
+    format: StyleFormat,
+    warnings: &mut Vec<SubtitleWarning>,
+) -> Option<AssStyle> {
+    let Some(fields) = split_fields(rest, format.field_count) else {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Style".to_owned(),
+            message: format!(
+                "Malformed Style line (expected {} fields)",
+                format.field_count
+            ),
+        });
+        return None;
+    };
+
+    let raw_name = fields.get(format.name_index)?.trim();
+    let cleaned_name_check = raw_name.trim_start_matches('*').trim();
+    if cleaned_name_check.is_empty() {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Style".to_owned(),
+            message: "Illegal empty Style Name".to_owned(),
+        });
+        return None;
+    }
+
+    let raw_font = fields.get(format.font_name_index)?.trim();
+    if raw_font.is_empty()
+        || raw_font == "@"
+        || raw_font
+            .strip_prefix('@')
+            .is_some_and(|s| s.trim().is_empty())
+    {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: format!("Style '{raw_name}'"),
+            message: format!("Illegal Fontname '{raw_font}'"),
+        });
+        return None;
+    }
+
+    let weight = if let Some(bold_idx) = format.bold_index {
+        let raw_bold = fields[bold_idx].trim();
+        match raw_bold.parse::<i32>() {
+            Ok(0) => WeightRequest::Regular,
+            Ok(-1 | 1) => WeightRequest::Bold,
+            Ok(w) if (2..=1000).contains(&w) => WeightRequest::Numeric(w as u16),
+            _ => {
+                warnings.push(SubtitleWarning {
+                    kind: SubtitleWarningKind::AssSyntax,
+                    line: Some(line_no),
+                    item: format!("Style '{raw_name}'"),
+                    message: format!("Illegal Bold setting '{raw_bold}'"),
+                });
+                WeightRequest::Regular
+            }
+        }
+    } else {
+        WeightRequest::Regular
+    };
+
+    let is_italic = if let Some(italic_idx) = format.italic_index {
+        let raw_italic = fields[italic_idx].trim();
+        match raw_italic.parse::<i32>() {
+            Ok(0) => false,
+            Ok(-1 | 1) => true,
+            _ => {
+                warnings.push(SubtitleWarning {
+                    kind: SubtitleWarningKind::AssSyntax,
+                    line: Some(line_no),
+                    item: format!("Style '{raw_name}'"),
+                    message: format!("Illegal Italic setting '{raw_italic}'"),
+                });
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    let encoding = if let Some(enc_idx) = format.encoding_index {
+        let raw_enc = fields[enc_idx].trim();
+        match raw_enc.parse::<i32>() {
+            Ok(enc) if is_valid_ass_encoding(enc) => enc as u16,
+            Ok(enc) => {
+                warnings.push(SubtitleWarning {
+                    kind: SubtitleWarningKind::AssSyntax,
+                    line: Some(line_no),
+                    item: format!("Style '{raw_name}'"),
+                    message: format!("Illegal ASS Encoding charset '{enc}'"),
+                });
+                u16::try_from(enc).unwrap_or(1)
+            }
+            Err(_) => {
+                warnings.push(SubtitleWarning {
+                    kind: SubtitleWarningKind::AssSyntax,
+                    line: Some(line_no),
+                    item: format!("Style '{raw_name}'"),
+                    message: format!("Illegal non-numeric Encoding '{raw_enc}'"),
+                });
+                1
+            }
+        }
+    } else {
+        1
+    };
 
     Some(AssStyle {
-        name: fields.get(format.name_index)?.trim().to_owned(),
-        font_name: fields.get(format.font_name_index)?.trim().to_owned(),
+        line: line_no,
+        name: raw_name.to_owned(),
+        font_name: raw_font.to_owned(),
+        weight,
+        is_italic,
+        encoding,
     })
 }
 
-fn parse_dialogue_line(rest: &str, format: EventFormat) -> Option<AssDialogue> {
-    let fields = split_fields(rest, format.field_count)?;
+fn parse_dialogue_line(
+    line_no: usize,
+    rest: &str,
+    format: EventFormat,
+    warnings: &mut Vec<SubtitleWarning>,
+) -> Option<AssDialogue> {
+    let Some(fields) = split_fields(rest, format.field_count) else {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Dialogue".to_owned(),
+            message: format!(
+                "Malformed Dialogue line (expected {} fields)",
+                format.field_count
+            ),
+        });
+        return None;
+    };
+
+    let start = format.start_index.map(|idx| fields[idx].trim().to_owned());
+    let end = format.end_index.map(|idx| fields[idx].trim().to_owned());
+
+    if start.as_deref().is_some_and(str::is_empty) {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Dialogue".to_owned(),
+            message: "Illegal empty Start timestamp".to_owned(),
+        });
+        return None;
+    }
+
+    if end.as_deref().is_some_and(str::is_empty) {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Dialogue".to_owned(),
+            message: "Illegal empty End timestamp".to_owned(),
+        });
+        return None;
+    }
+
+    let raw_style = fields.get(format.style_index)?.trim();
+    if raw_style.trim_start_matches('*').trim().is_empty() {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Dialogue".to_owned(),
+            message: "Illegal empty Style reference in Dialogue".to_owned(),
+        });
+        return None;
+    }
 
     Some(AssDialogue {
-        style: fields.get(format.style_index)?.trim().to_owned(),
+        line: line_no,
+        start,
+        end,
+        style: raw_style.to_owned(),
         text: fields.get(format.text_index)?.to_string(),
     })
 }
@@ -189,26 +454,20 @@ mod tests {
             "Format: Fontname, Name, Fontsize\n",
             "Style: SimHei, Heading, 24\n",
             "[V4+ Styles]\n",
-            "Format: Name, Fontname\n",
-            "Style: Default, Arial\n",
+            "Format: Name, Fontname, Bold, Italic, Encoding\n",
+            "Style: Default, Arial, -1, 0, 1\n",
             "[Events]\n",
             "Format: Layer, Start, End, Style, Text\n",
             "Dialogue: 0,0:00:00.00,0:00:05.00,Heading,Hello\n",
         ));
 
-        assert_eq!(
-            doc.styles,
-            vec![
-                AssStyle {
-                    name: "Heading".to_owned(),
-                    font_name: "SimHei".to_owned(),
-                },
-                AssStyle {
-                    name: "Default".to_owned(),
-                    font_name: "Arial".to_owned(),
-                },
-            ]
-        );
+        assert_eq!(doc.styles.len(), 2);
+        assert_eq!(doc.styles[0].name, "Heading");
+        assert_eq!(doc.styles[0].font_name, "SimHei");
+        assert_eq!(doc.styles[0].weight, WeightRequest::Regular);
+        assert_eq!(doc.styles[1].name, "Default");
+        assert_eq!(doc.styles[1].font_name, "Arial");
+        assert_eq!(doc.styles[1].weight, WeightRequest::Bold);
         assert_eq!(doc.dialogues.len(), 1);
         assert_eq!(doc.dialogues[0].style, "Heading");
         assert_eq!(doc.dialogues[0].text, "Hello");
@@ -227,34 +486,31 @@ mod tests {
     }
 
     #[test]
-    fn ignores_comments_unknown_sections_and_lines_before_format() {
+    fn records_warnings_for_lines_before_format_and_bad_encoding() {
         let doc = parse_ass(concat!(
             "[Script Info]\n",
-            "Style: Ignored, Arial\n",
+            "; Font Subset: ABCDEF12 - Source Han Sans SC\n",
+            "WrapStyle: 2\n",
             "[v4+ styles]\n",
             "style: BeforeFormat, Arial\n",
-            "format: Name, Fontname\n",
+            "format: Name, Fontname, Encoding\n",
             "; Comment line\n",
-            "STYLE: Default, Noto Sans\n",
+            "STYLE: Default, Noto Sans, 999\n",
+            "[Fonts]\n",
+            "fontname: custom_0.ttf\n",
             "[events]\n",
             "dialogue: Default, before format\n",
             "FORMAT: Style, Text\n",
             "DIALOGUE: Default, kept\n",
         ));
 
-        assert_eq!(
-            doc.styles,
-            vec![AssStyle {
-                name: "Default".to_owned(),
-                font_name: "Noto Sans".to_owned(),
-            }]
-        );
-        assert_eq!(
-            doc.dialogues,
-            vec![AssDialogue {
-                style: "Default".to_owned(),
-                text: " kept".to_owned(),
-            }]
-        );
+        assert_eq!(doc.wrap_style, 2);
+        assert_eq!(doc.subset_comments.len(), 1);
+        assert!(doc.has_embedded_fonts_section);
+        assert_eq!(doc.embedded_items.len(), 1);
+        assert_eq!(doc.styles.len(), 1);
+        assert_eq!(doc.dialogues.len(), 1);
+        // Warnings: Style before Format, illegal Encoding 999, Dialogue before Format
+        assert_eq!(doc.syntax_warnings.len(), 3);
     }
 }

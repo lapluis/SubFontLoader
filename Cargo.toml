@@ -21,5 +21,5 @@ unicode-normalization = "0.1.25"
 unrar-ng = "0.7.5"
 walkdir = "2.5.0"
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
-winsafe = { version = "0.0.27", features = ["comctl", "gui", "ole", "shell", "user"] }
+winsafe = { version = "0.0.27", features = ["advapi", "comctl", "gui", "ole", "shell", "user"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
