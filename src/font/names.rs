@@ -26,6 +26,13 @@ pub(crate) const INDEX_NAME_IDS: &[u16] = &[
     name_id::WWS_SUBFAMILY,
 ];
 
+pub fn is_family_name_id(name_id: u16) -> bool {
+    matches!(
+        name_id,
+        name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY | name_id::WWS_FAMILY
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontAlias {
     pub name_id: u16,

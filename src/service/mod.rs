@@ -15,14 +15,14 @@ use crate::{
     font::{
         self, format_font_revision,
         index::{
-            FontIndex, FontIndexInspection, FontMatch, FontSpecRequest, IndexProgress,
-            ResolveReport, ResolvedFont, ScanSummary, canonicalize_font_root,
-            inspect_existing_index, normalize_font_name,
+            FontIndex, FontIndexInspection, FontMatch, IndexProgress, ResolveReport, ResolvedFont,
+            ScanSummary, canonicalize_font_root, inspect_existing_index,
         },
         style_match::StyleMatchQuality,
         system as system_fonts,
     },
     font_loader::{FailedFont, FontSession, LoadSummary},
+    model::{FontSpecRequest, normalize_font_name},
     subtitle::{self, SubtitleAnalyzeOptions, SubtitleFileError},
 };
 

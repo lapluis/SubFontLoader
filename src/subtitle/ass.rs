@@ -1,4 +1,4 @@
-use crate::font::style_match::WeightRequest;
+use crate::model::WeightRequest;
 
 use super::diagnostics::{SubtitleWarning, SubtitleWarningKind, is_valid_ass_encoding};
 

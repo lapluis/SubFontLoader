@@ -6,9 +6,10 @@ use std::{
 use crate::{
     font::{
         glyphs::{FaceGlyphCheck, GlyphCoverageChecker},
-        index::{FontSpecRequest, IndexQuerySession, normalize_font_name},
+        index::IndexQuerySession,
         system::SystemFontLibrary,
     },
+    model::{FontSpecRequest, normalize_font_name},
     subtitle::{
         self, RealStyleLookup, SubtitleWarning, SubtitleWarningKind, check_hardcoded_style_suffix,
     },

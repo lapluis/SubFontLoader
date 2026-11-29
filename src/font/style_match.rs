@@ -1,36 +1,4 @@
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum WeightRequest {
-    #[default]
-    Regular,
-    Bold,
-    Numeric(u16),
-}
-
-impl WeightRequest {
-    pub fn target_weight(self) -> u16 {
-        match self {
-            Self::Regular => 400,
-            Self::Bold => 700,
-            Self::Numeric(weight) => weight,
-        }
-    }
-
-    pub fn is_bold_flag(self) -> bool {
-        match self {
-            Self::Regular => false,
-            Self::Bold => true,
-            Self::Numeric(weight) => weight >= 612,
-        }
-    }
-
-    pub fn label(self) -> String {
-        match self {
-            Self::Regular => "Regular (\\b0)".to_owned(),
-            Self::Bold => "Bold (\\b1)".to_owned(),
-            Self::Numeric(weight) => format!("Weight {weight} (\\b{weight})"),
-        }
-    }
-}
+use crate::model::WeightRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StyleCandidate {

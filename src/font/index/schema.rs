@@ -8,12 +8,9 @@ use redb::{MultimapTableDefinition, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ttf_parser::name_id;
 
-use crate::font::FontFileAnalysis;
+use crate::{font::FontFileAnalysis, model::normalize_font_name};
 
-use super::{
-    query::normalize_font_name,
-    store::{path_to_db_text, unix_timestamp_now},
-};
+use super::store::{path_to_db_text, unix_timestamp_now};
 
 /// Current redb index schema version.
 pub const SCHEMA_VERSION: u32 = 7;
@@ -107,13 +104,6 @@ pub struct FontNameRecord {
     pub name_id: u16,
     pub name: String,
     pub name_norm: String,
-}
-
-pub(crate) fn is_family_name_id(name_id: u16) -> bool {
-    matches!(
-        name_id,
-        name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY | name_id::WWS_FAMILY
-    )
 }
 
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {

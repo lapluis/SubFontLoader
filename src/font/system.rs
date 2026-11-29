@@ -10,10 +10,10 @@ use winsafe::{self as w, co};
 use crate::{
     discover,
     font::{
-        analyze_font_file,
-        index::{is_family_name_id, normalize_font_name},
-        style_match::{StyleCandidate, StyleMatchQuality, WeightRequest, select_style_candidates},
+        analyze_font_file, is_family_name_id,
+        style_match::{StyleCandidate, StyleMatchQuality, select_style_candidates},
     },
+    model::{WeightRequest, normalize_font_name},
 };
 
 static SYSTEM_FONT_LIBRARY: OnceLock<SystemFontLibrary> = OnceLock::new();

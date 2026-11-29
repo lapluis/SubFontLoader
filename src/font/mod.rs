@@ -6,5 +6,5 @@ pub mod system;
 
 pub use names::{
     FontAlias, FontFaceAnalysis, FontFileAnalysis, FontName, analyze_font_data, analyze_font_file,
-    format_font_revision,
+    format_font_revision, is_family_name_id,
 };

@@ -1,4 +1,4 @@
-use crate::font::index::normalize_font_name;
+use crate::model::normalize_font_name;
 
 use super::diagnostics::{SubtitleWarning, SubtitleWarningKind};
 

@@ -9,11 +9,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use redb::{ReadOnlyMultimapTable, ReadOnlyTable, ReadableDatabase};
-use unicode_normalization::UnicodeNormalization;
 
-use crate::font::{
-    format_font_revision,
-    style_match::{StyleCandidate, StyleMatchQuality, WeightRequest, select_style_candidates},
+use crate::{
+    font::{
+        format_font_revision, is_family_name_id,
+        style_match::{StyleCandidate, StyleMatchQuality, select_style_candidates},
+    },
+    model::{FontSpecRequest, WeightRequest, normalize_font_name},
 };
 
 #[cfg(test)]
@@ -21,7 +23,6 @@ use super::store::path_to_db_text;
 use super::{
     schema::{
         FORWARD_INDEX_TABLE, FontFaceIndexRecord, FontFileIndexRecord, REVERSE_INDEX_TABLE, decode,
-        is_family_name_id,
     },
     store::{FontIndex, read_current_meta_record, relative_path_to_path_buf},
 };
@@ -42,13 +43,6 @@ pub struct FontMatch {
     pub num_glyphs: u16,
     pub font_revision: u32,
     pub modified_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FontSpecRequest {
-    pub font_name: String,
-    pub weight: WeightRequest,
-    pub is_italic: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,32 +553,6 @@ impl IndexQuerySession {
     }
 }
 
-pub fn normalize_font_name(name: &str) -> String {
-    let normalized = name.trim().nfkc().collect::<String>();
-    let mut collapsed = String::new();
-    let mut last_was_space = false;
-
-    for ch in normalized.chars() {
-        if ch.is_whitespace() {
-            if !last_was_space && !collapsed.is_empty() {
-                collapsed.push(' ');
-                last_was_space = true;
-            }
-        } else {
-            collapsed.push(ch);
-            last_was_space = false;
-        }
-    }
-
-    let lowered = collapsed.trim().to_lowercase();
-    lowered
-        .strip_prefix('@')
-        .unwrap_or(&lowered)
-        .trim_start()
-        .trim()
-        .to_owned()
-}
-
 fn style_redirect_suffix(weight_req: WeightRequest, italic_req: bool) -> Option<&'static str> {
     let bold = weight_req.is_bold_flag();
     match (bold, italic_req) {
@@ -695,16 +663,16 @@ fn sort_font_matches(matches: &mut [FontMatch]) {
 mod tests {
     use std::{collections::BTreeMap, fs};
 
-    use crate::font::{
-        index::{
-            FontSpecRequest, canonicalize_font_root,
+    use crate::{
+        font::index::{
+            canonicalize_font_root,
             schema::{
                 FontExtension, FontFaceIndexRecord, FontFileIndexRecord, FontNameRecord,
                 build_meta_record,
             },
             store::FontIndex,
         },
-        style_match::WeightRequest,
+        model::{FontSpecRequest, WeightRequest},
     };
 
     #[test]

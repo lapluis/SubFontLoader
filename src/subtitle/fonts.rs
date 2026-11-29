@@ -5,10 +5,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-use crate::font::{
-    index::{FontSpecRequest, normalize_font_name},
-    style_match::WeightRequest,
-};
+use crate::model::{FontSpecRequest, WeightRequest, normalize_font_name};
 
 use super::{
     ass::{self, AssDialogue},
