@@ -36,13 +36,13 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --profile production --target x86_64-pc-windows-msvc
       - name: Package release archive
         shell: pwsh
         run: |
           $stage = "release-stage"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/*.exe" $stage
+          Copy-Item "target/x86_64-pc-windows-msvc/production/*.exe" $stage
           Copy-Item "README.md", "LICENSE" $stage
           $tag = $env:GITHUB_REF_NAME
           Compress-Archive -Path "$stage/*" -DestinationPath "SubFontLoader-$tag-windows-x86_64.zip" -Force
