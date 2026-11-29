@@ -1,4 +1,5 @@
 mod diagnostics;
+mod session;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -12,11 +13,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     font::{self, format_font_revision, style_match::StyleMatchQuality},
-    font_loader::{FailedFont, FontSession, LoadSummary},
     index::{
-        FontIndex, FontIndexInspection, FontMatch, IndexProgress, ResolveReport, ResolvedFont,
-        ScanSummary, cached_system_font_library_with, canonicalize_font_root,
-        inspect_existing_index,
+        FontIndex, cached_system_font_library_with, canonicalize_font_root, inspect_existing_index,
     },
     model::{FontSpecRequest, normalize_font_name},
     scanner,
@@ -24,6 +22,16 @@ use crate::{
 };
 
 use diagnostics::{collect_subtitle_diagnostics, file_label, verify_glyph_coverage};
+
+pub use crate::{
+    font_loader::{FailedFont, LoadSummary, LoadedFont, UnloadSummary},
+    index::{
+        FontIndexInspection, FontMatch, IndexProgress, ResolveReport, ResolvedFont, ScanSummary,
+        is_index_cancelled,
+    },
+    scanner::DroppedInputKind,
+};
+pub use session::ManagedFontSession;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckWarningKind {
@@ -83,6 +91,21 @@ pub struct SubtitleLoadOutcome {
     pub failed_subtitle_files: Vec<SubtitleFileError>,
     pub warnings: Vec<String>,
     pub check_warnings: Vec<CheckWarning>,
+}
+
+#[derive(Debug)]
+pub struct FontRootSwitchOutcome {
+    pub summary: ScanSummary,
+    pub unloaded_count: usize,
+    pub unload_error: Option<String>,
+}
+
+pub fn classify_dropped_inputs(inputs: &[PathBuf]) -> DroppedInputKind {
+    scanner::classify_dropped_inputs(inputs)
+}
+
+pub fn paths_equal(left: &Path, right: &Path) -> bool {
+    scanner::paths_equal(left, right)
 }
 
 pub fn inspect_index_status(font_root: &Path, db_path: &Path) -> Result<FontIndexInspection> {
@@ -167,6 +190,38 @@ where
     }
 }
 
+pub fn switch_font_root_with_cancel<F>(
+    session: &mut ManagedFontSession,
+    font_root: &Path,
+    db_path: &Path,
+    on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<FontRootSwitchOutcome>
+where
+    F: FnMut(IndexProgress),
+{
+    let loaded_before = session.loaded_count();
+    let unload_error = session.unload_all().err().map(|error| format!("{error:#}"));
+    let unloaded_count = loaded_before.saturating_sub(session.loaded_count());
+
+    let font_root = canonicalize_font_root(font_root)?;
+    let (font_paths, scan_warnings) = scanner::discover_fonts_lossy(&font_root, true);
+    let mut index = FontIndex::open(db_path)?;
+    let summary = index.rebuild_root_with_cancel(
+        &font_root,
+        &font_paths,
+        &scan_warnings,
+        on_progress,
+        cancel,
+    )?;
+
+    Ok(FontRootSwitchOutcome {
+        summary,
+        unloaded_count,
+        unload_error,
+    })
+}
+
 pub fn ensure_index_ready(font_root: &Path, db_path: &Path) -> Result<()> {
     match inspect_index_status(font_root, db_path)? {
         FontIndexInspection::Ready(_) => Ok(()),
@@ -192,7 +247,7 @@ pub fn resolve_and_load_subtitles_with_options(
     font_root: &Path,
     db_path: &Path,
     options: SubtitleResolveOptions,
-    session: &mut FontSession,
+    session: &mut ManagedFontSession,
 ) -> Result<SubtitleLoadOutcome> {
     ensure_index_ready(font_root, db_path)?;
 
@@ -408,7 +463,7 @@ pub fn resolve_and_load_subtitles_with_options(
 
 pub fn load_direct_font_files(
     paths: &[PathBuf],
-    session: &mut FontSession,
+    session: &mut ManagedFontSession,
 ) -> Result<DirectFontLoadOutcome> {
     if paths.is_empty() {
         bail!("no font files were provided");
@@ -577,7 +632,7 @@ pub fn load_direct_font_files(
 
 pub fn load_direct_font_archive(
     archive_path: &Path,
-    session: &mut FontSession,
+    session: &mut ManagedFontSession,
 ) -> Result<DirectFontLoadOutcome> {
     let prepared = scanner::prepare_direct_font_archive(archive_path)?;
     let outcome = load_direct_font_files(&prepared.paths, session)?;
@@ -674,7 +729,7 @@ mod tests {
         );
         fs::write(&sub_path, ass_content)?;
 
-        let mut session = FontSession::new();
+        let mut session = ManagedFontSession::new();
         let outcome = resolve_and_load_subtitles_with_options(
             std::slice::from_ref(&sub_path),
             &font_root,
@@ -728,6 +783,51 @@ mod tests {
         );
 
         session.unload_all()?;
+        Ok(())
+    }
+
+    #[test]
+    fn switch_font_root_unloads_existing_session_and_rebuilds_index() -> Result<()> {
+        let Some((src_font, family_name)) = first_system_ttf() else {
+            return Ok(());
+        };
+
+        let temp_dir = tempfile::tempdir()?;
+        let root_a = temp_dir.path().join("fonts_a");
+        let root_b = temp_dir.path().join("fonts_b");
+        let db_path = temp_dir.path().join("font_index.redb");
+        fs::create_dir(&root_a)?;
+        fs::create_dir(&root_b)?;
+
+        let font_a = root_a.join("a.ttf");
+        let font_b = root_b.join("b.ttf");
+        fs::copy(&src_font, &font_a)?;
+        fs::copy(&src_font, &font_b)?;
+
+        update_or_rebuild_index(&root_a, &db_path, |_| {})?;
+
+        let mut session = ManagedFontSession::new();
+        let load = session.load_fonts(vec![font_a])?;
+        assert_eq!(load.loaded.len(), 1);
+        assert_eq!(session.loaded_count(), 1);
+
+        let outcome = switch_font_root_with_cancel(
+            &mut session,
+            &root_b,
+            &db_path,
+            |_| {},
+            &AtomicBool::new(false),
+        )?;
+
+        assert_eq!(outcome.unloaded_count, 1);
+        assert!(outcome.unload_error.is_none());
+        assert_eq!(session.loaded_count(), 0);
+        assert_eq!(outcome.summary.indexed_files, 1);
+
+        let index = FontIndex::open(&db_path)?;
+        let matches = index.query_name(&family_name)?;
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].relative_path, "b.ttf");
         Ok(())
     }
 }

@@ -5,11 +5,9 @@ use std::{
 
 use anyhow::Result;
 
-use crate::{
-    font_loader::FontSession,
-    index::{FontIndex, FontIndexInspection, IndexProgress, ScanSummary, is_index_cancelled},
-    scanner,
-    service::{self, SubtitleResolveOptions},
+use crate::service::{
+    self, FontIndexInspection, IndexProgress, ManagedFontSession, ScanSummary,
+    SubtitleResolveOptions, is_index_cancelled,
 };
 
 use super::view_model::SubtitleLoadView;
@@ -29,7 +27,7 @@ pub enum GuiTask {
         db_path: PathBuf,
     },
     SwitchFontRoot {
-        old_session: FontSession,
+        old_session: ManagedFontSession,
         font_root: PathBuf,
         db_path: PathBuf,
     },
@@ -38,18 +36,18 @@ pub enum GuiTask {
         font_root: PathBuf,
         db_path: PathBuf,
         options: SubtitleResolveOptions,
-        current_session: FontSession,
+        current_session: ManagedFontSession,
     },
     LoadDirectFontFiles {
         paths: Vec<PathBuf>,
-        current_session: FontSession,
+        current_session: ManagedFontSession,
     },
     LoadDirectFontArchive {
         archive_path: PathBuf,
-        current_session: FontSession,
+        current_session: ManagedFontSession,
     },
     UnloadFonts {
-        session: FontSession,
+        session: ManagedFontSession,
     },
 }
 
@@ -66,20 +64,20 @@ pub enum GuiEvent {
     },
     FontRootSwitched {
         summary: ScanSummary,
-        session: FontSession,
+        session: ManagedFontSession,
         unloaded_count: usize,
         unload_error: Option<String>,
     },
     FontsLoaded {
         view: SubtitleLoadView,
-        session: FontSession,
+        session: ManagedFontSession,
     },
     FontsUnloaded {
-        session: FontSession,
+        session: ManagedFontSession,
         unloaded_count: usize,
     },
     UnloadFailed {
-        session: FontSession,
+        session: ManagedFontSession,
         error: String,
     },
     Cancelled,
@@ -161,27 +159,18 @@ where
             font_root,
             db_path,
         } => {
-            let loaded_before = old_session.loaded_count();
-            let unload_error = old_session
-                .unload_all()
-                .err()
-                .map(|error| format!("{error:#}"));
-            let unloaded_count = loaded_before.saturating_sub(old_session.loaded_count());
-
-            let mut index = FontIndex::open(&db_path)?;
-            let (font_paths, scan_warnings) = scanner::discover_fonts_lossy(&font_root, true);
-            let summary = index.rebuild_root_with_cancel(
+            let outcome = service::switch_font_root_with_cancel(
+                &mut old_session,
                 &font_root,
-                &font_paths,
-                &scan_warnings,
+                &db_path,
                 on_progress,
                 cancel,
             )?;
             Ok(GuiEvent::FontRootSwitched {
-                summary,
+                summary: outcome.summary,
                 session: old_session,
-                unloaded_count,
-                unload_error,
+                unloaded_count: outcome.unloaded_count,
+                unload_error: outcome.unload_error,
             })
         }
         GuiTask::LoadSubtitleInputs {
@@ -288,10 +277,7 @@ mod tests {
         let db_path = temp_dir.path().join("font_index.redb");
         fs::create_dir(&font_root)?;
 
-        {
-            let mut index = FontIndex::open(&db_path)?;
-            index.rebuild_root(&font_root, &[], &[])?;
-        }
+        service::update_or_rebuild_index(&font_root, &db_path, |_| {})?;
 
         let event = run_task(GuiTask::InspectIndex { font_root, db_path });
 
@@ -306,10 +292,7 @@ mod tests {
         let db_path = temp_dir.path().join("font_index.redb");
         fs::create_dir(&font_root)?;
 
-        {
-            let mut index = FontIndex::open(&db_path)?;
-            index.rebuild_root(&font_root, &[], &[])?;
-        }
+        service::update_or_rebuild_index(&font_root, &db_path, |_| {})?;
 
         let Some(source_font) = first_system_font() else {
             return Ok(());
@@ -326,14 +309,11 @@ mod tests {
         assert_eq!(summary.indexed_files, 1);
         assert_eq!(summary.failed_files, 0);
 
-        let analysis = crate::font::analyze_font_file(&added_font)?;
-        let family = analysis
-            .faces
-            .first()
-            .and_then(|face| face.family_name.clone())
-            .expect("system font has a family name");
-        let index = FontIndex::open(&db_path)?;
-        assert!(!index.query_name(&family)?.is_empty());
+        let inspected = service::inspect_index_status(&font_root, &db_path)?;
+        let FontIndexInspection::Ready(persisted) = inspected else {
+            anyhow::bail!("expected persisted ready index, got {inspected:?}");
+        };
+        assert_eq!(persisted.indexed_files, 1);
         Ok(())
     }
 
@@ -346,10 +326,7 @@ mod tests {
         let db_path = temp_dir.path().join("font_index.redb");
         fs::create_dir(&font_root)?;
 
-        {
-            let mut index = FontIndex::open(&db_path)?;
-            index.rebuild_root(&font_root, &[], &[])?;
-        }
+        service::update_or_rebuild_index(&font_root, &db_path, |_| {})?;
 
         let zip_path = temp_dir.path().join("episode.zip");
         {
@@ -380,7 +357,7 @@ mod tests {
                 check_missing_glyphs: true,
                 skip_zero_duration_lines: true,
             },
-            current_session: FontSession::new(),
+            current_session: ManagedFontSession::new(),
         });
 
         let GuiEvent::FontsLoaded { view, .. } = event else {
@@ -421,7 +398,7 @@ mod tests {
 
         let event = run_task(GuiTask::LoadDirectFontArchive {
             archive_path: zip_path,
-            current_session: FontSession::new(),
+            current_session: ManagedFontSession::new(),
         });
 
         let GuiEvent::FontsLoaded { view, mut session } = event else {

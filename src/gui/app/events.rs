@@ -5,7 +5,7 @@ use std::{
 
 use winsafe::{self as w, co, gui, prelude::*};
 
-use crate::{scanner, service::SubtitleResolveOptions};
+use crate::service::{self, DroppedInputKind, SubtitleResolveOptions};
 
 use super::{
     super::{
@@ -307,7 +307,7 @@ impl MainWindow {
                 .canonicalize()
                 .unwrap_or_else(|_| state.font_root.clone());
 
-            if scanner::paths_equal(&old_root, &new_root) {
+            if service::paths_equal(&old_root, &new_root) {
                 return Ok(());
             }
 
@@ -356,7 +356,7 @@ impl MainWindow {
             return;
         }
 
-        let input_kind = scanner::classify_dropped_inputs(&inputs);
+        let input_kind = service::classify_dropped_inputs(&inputs);
 
         let task = {
             let mut state = state.lock().unwrap();
@@ -374,7 +374,7 @@ impl MainWindow {
             }
 
             match input_kind {
-                scanner::DroppedInputKind::FontFiles => {
+                DroppedInputKind::FontFiles => {
                     state.load_status = LoadStatus::LoadingFonts;
                     state.status_hint = None;
                     state.is_busy = true;
@@ -385,7 +385,7 @@ impl MainWindow {
                         current_session: state.font_session.take().unwrap_or_default(),
                     }
                 }
-                scanner::DroppedInputKind::FontArchive => {
+                DroppedInputKind::FontArchive => {
                     state.load_status = LoadStatus::LoadingFonts;
                     state.status_hint = None;
                     state.is_busy = true;
@@ -396,7 +396,7 @@ impl MainWindow {
                         current_session: state.font_session.take().unwrap_or_default(),
                     }
                 }
-                scanner::DroppedInputKind::Subtitles => {
+                DroppedInputKind::Subtitles => {
                     if !state.index_status.is_ready() {
                         let message = state.index_status.load_block_message();
                         state.load_status = LoadStatus::Failed(message.clone());

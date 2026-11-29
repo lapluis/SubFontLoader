@@ -3,11 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    font_loader::{FailedFont, LoadSummary},
-    index::ResolveReport,
-    service::CheckWarning,
-};
+use crate::service::{CheckWarning, FailedFont, LoadSummary, ResolveReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResultFilter {
@@ -532,10 +528,9 @@ fn push_line(output: &mut String, line: String) {
 #[cfg(test)]
 mod tests {
     use super::SubtitleLoadView;
-    use crate::{
-        index::{FontMatch, ResolveReport, ResolvedFont},
-        service::{CheckWarning, CheckWarningKind},
-        session::{FailedFont, LoadSummary, LoadedFont},
+    use crate::service::{
+        CheckWarning, CheckWarningKind, FailedFont, FontMatch, LoadSummary, LoadedFont,
+        ResolveReport, ResolvedFont,
     };
     use std::path::{Path, PathBuf};
 

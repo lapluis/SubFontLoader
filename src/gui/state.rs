@@ -1,9 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{
-    index::{FontIndexInspection, IndexProgress, ScanSummary},
-    session::FontSession,
-};
+use crate::service::{FontIndexInspection, IndexProgress, ManagedFontSession, ScanSummary};
 
 use super::{
     commands,
@@ -19,7 +16,7 @@ pub struct AppState {
     pub db_path: PathBuf,
     pub index_status: IndexStatus,
     pub load_status: LoadStatus,
-    pub font_session: Option<FontSession>,
+    pub font_session: Option<ManagedFontSession>,
     pub is_busy: bool,
     pub active_filter: ResultFilter,
     pub show_raw_text: bool,
@@ -40,7 +37,7 @@ impl AppState {
             db_path,
             index_status: IndexStatus::Unknown,
             load_status: LoadStatus::Idle,
-            font_session: Some(FontSession::new()),
+            font_session: Some(ManagedFontSession::new()),
             is_busy: false,
             active_filter: ResultFilter::All,
             show_raw_text: false,
@@ -53,7 +50,7 @@ impl AppState {
     pub fn loaded_font_count(&self) -> usize {
         self.font_session
             .as_ref()
-            .map(FontSession::loaded_count)
+            .map(ManagedFontSession::loaded_count)
             .unwrap_or_default()
     }
 

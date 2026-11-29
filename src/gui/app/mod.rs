@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use winsafe::{self as w, co, gui, prelude::*};
 
-use crate::{font_loader::FontSession, index::FontIndexInspection};
+use crate::service::{FontIndexInspection, ManagedFontSession};
 
 use super::{
     commands,
@@ -526,7 +526,9 @@ impl MainWindow {
                     }
                     state.load_status = LoadStatus::Failed(error.clone());
                     state.last_notice = Some((RowKind::Failed, error.clone()));
-                    state.font_session.get_or_insert_with(FontSession::new);
+                    state
+                        .font_session
+                        .get_or_insert_with(ManagedFontSession::new);
                     dialogs::show_message(self.wnd.hwnd(), &error);
                 }
             }
