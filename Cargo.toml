@@ -31,3 +31,10 @@ walkdir = "2.5.0"
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 winsafe = { version = "0.0.27", features = ["advapi", "comctl", "gui", "ole", "shell", "user"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[profile.production]
+inherits = "release"
+opt-level = 3
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
