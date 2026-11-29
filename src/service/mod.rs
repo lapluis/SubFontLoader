@@ -11,18 +11,15 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    discover,
-    font::{
-        self, format_font_revision,
-        index::{
-            FontIndex, FontIndexInspection, FontMatch, IndexProgress, ResolveReport, ResolvedFont,
-            ScanSummary, canonicalize_font_root, inspect_existing_index,
-        },
-        style_match::StyleMatchQuality,
-        system as system_fonts,
-    },
+    font::{self, format_font_revision, style_match::StyleMatchQuality},
     font_loader::{FailedFont, FontSession, LoadSummary},
+    index::{
+        FontIndex, FontIndexInspection, FontMatch, IndexProgress, ResolveReport, ResolvedFont,
+        ScanSummary, cached_system_font_library_with, canonicalize_font_root,
+        inspect_existing_index,
+    },
     model::{FontSpecRequest, normalize_font_name},
+    scanner,
     subtitle::{self, SubtitleAnalyzeOptions, SubtitleFileError},
 };
 
@@ -120,9 +117,10 @@ where
         return Ok(FontIndexInspection::OutdatedSchema { schema_version });
     }
 
+    let (font_paths, scan_warnings) = scanner::discover_fonts_lossy(&font_root, true);
     let mut index = FontIndex::open(db_path)?;
     index
-        .update_bound_root_with_cancel(&font_root, on_progress, cancel)
+        .update_bound_root_with_cancel(&font_root, &font_paths, &scan_warnings, on_progress, cancel)
         .map(FontIndexInspection::Ready)
 }
 
@@ -148,12 +146,24 @@ where
 {
     let mut index = FontIndex::open(db_path)?;
     let font_root = canonicalize_font_root(font_root)?;
+    let (font_paths, scan_warnings) = scanner::discover_fonts_lossy(&font_root, true);
 
     match index.active_font_root()? {
-        Some(active_root) if discover::paths_equal(&active_root, &font_root) => {
-            index.update_bound_root_with_cancel(&font_root, on_progress, cancel)
-        }
-        _ => index.rebuild_root_with_cancel(&font_root, on_progress, cancel),
+        Some(active_root) if scanner::paths_equal(&active_root, &font_root) => index
+            .update_bound_root_with_cancel(
+                &font_root,
+                &font_paths,
+                &scan_warnings,
+                on_progress,
+                cancel,
+            ),
+        _ => index.rebuild_root_with_cancel(
+            &font_root,
+            &font_paths,
+            &scan_warnings,
+            on_progress,
+            cancel,
+        ),
     }
 }
 
@@ -187,7 +197,7 @@ pub fn resolve_and_load_subtitles_with_options(
     ensure_index_ready(font_root, db_path)?;
 
     let prepared =
-        discover::prepare_subtitle_inputs(inputs).context("failed to prepare subtitle inputs")?;
+        scanner::prepare_subtitle_inputs(inputs).context("failed to prepare subtitle inputs")?;
     let subtitles = &prepared.paths;
     if subtitles.is_empty() {
         bail!("no supported subtitle files (.ass, .ssa) were found");
@@ -211,7 +221,7 @@ pub fn resolve_and_load_subtitles_with_options(
     let query_session = index.query_session()?;
     let system_lib = options
         .avoid_system_fonts
-        .then(system_fonts::cached_system_font_library);
+        .then(|| cached_system_font_library_with(scanner::discover_system_font_paths));
 
     let mut check_warnings = Vec::<CheckWarning>::new();
     for input_warn in &prepared.warnings {
@@ -418,7 +428,7 @@ pub fn load_direct_font_files(
     let mut check_warnings = Vec::new();
 
     for path in paths {
-        if !path.is_file() || !discover::is_supported_font(path) {
+        if !path.is_file() || !scanner::is_supported_font(path) {
             failed_fonts.push(FailedFont {
                 path: path.clone(),
                 error: "unsupported font file; expected .ttf, .otf, .ttc, or .otc".to_owned(),
@@ -569,7 +579,7 @@ pub fn load_direct_font_archive(
     archive_path: &Path,
     session: &mut FontSession,
 ) -> Result<DirectFontLoadOutcome> {
-    let prepared = discover::prepare_direct_font_archive(archive_path)?;
+    let prepared = scanner::prepare_direct_font_archive(archive_path)?;
     let outcome = load_direct_font_files(&prepared.paths, session)?;
 
     if session.loaded_count() > 0 {
@@ -641,7 +651,8 @@ mod tests {
 
         {
             let mut index = FontIndex::open(&db_path)?;
-            index.rebuild_root(&font_root)?;
+            let (font_paths, warnings) = scanner::discover_fonts_lossy(&font_root, true);
+            index.rebuild_root(&font_root, &font_paths, &warnings)?;
         }
 
         // Craft subtitle with subset comment, undefined style, CJK encoding warning, and PUA/unmapped char U+10FFFD

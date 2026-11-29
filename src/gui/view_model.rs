@@ -4,8 +4,8 @@ use std::{
 };
 
 use crate::{
-    font::index::ResolveReport,
     font_loader::{FailedFont, LoadSummary},
+    index::ResolveReport,
     service::CheckWarning,
 };
 
@@ -533,7 +533,7 @@ fn push_line(output: &mut String, line: String) {
 mod tests {
     use super::SubtitleLoadView;
     use crate::{
-        font::index::{FontMatch, ResolveReport, ResolvedFont},
+        index::{FontMatch, ResolveReport, ResolvedFont},
         service::{CheckWarning, CheckWarningKind},
         session::{FailedFont, LoadSummary, LoadedFont},
     };

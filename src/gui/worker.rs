@@ -6,8 +6,9 @@ use std::{
 use anyhow::Result;
 
 use crate::{
-    font::index::{FontIndex, FontIndexInspection, IndexProgress, ScanSummary, is_index_cancelled},
     font_loader::FontSession,
+    index::{FontIndex, FontIndexInspection, IndexProgress, ScanSummary, is_index_cancelled},
+    scanner,
     service::{self, SubtitleResolveOptions},
 };
 
@@ -168,7 +169,14 @@ where
             let unloaded_count = loaded_before.saturating_sub(old_session.loaded_count());
 
             let mut index = FontIndex::open(&db_path)?;
-            let summary = index.rebuild_root_with_cancel(&font_root, on_progress, cancel)?;
+            let (font_paths, scan_warnings) = scanner::discover_fonts_lossy(&font_root, true);
+            let summary = index.rebuild_root_with_cancel(
+                &font_root,
+                &font_paths,
+                &scan_warnings,
+                on_progress,
+                cancel,
+            )?;
             Ok(GuiEvent::FontRootSwitched {
                 summary,
                 session: old_session,
@@ -282,7 +290,7 @@ mod tests {
 
         {
             let mut index = FontIndex::open(&db_path)?;
-            index.rebuild_root(&font_root)?;
+            index.rebuild_root(&font_root, &[], &[])?;
         }
 
         let event = run_task(GuiTask::InspectIndex { font_root, db_path });
@@ -300,7 +308,7 @@ mod tests {
 
         {
             let mut index = FontIndex::open(&db_path)?;
-            index.rebuild_root(&font_root)?;
+            index.rebuild_root(&font_root, &[], &[])?;
         }
 
         let Some(source_font) = first_system_font() else {
@@ -340,7 +348,7 @@ mod tests {
 
         {
             let mut index = FontIndex::open(&db_path)?;
-            index.rebuild_root(&font_root)?;
+            index.rebuild_root(&font_root, &[], &[])?;
         }
 
         let zip_path = temp_dir.path().join("episode.zip");

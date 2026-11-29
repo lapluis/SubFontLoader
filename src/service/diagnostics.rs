@@ -4,11 +4,8 @@ use std::{
 };
 
 use crate::{
-    font::{
-        glyphs::{FaceGlyphCheck, GlyphCoverageChecker},
-        index::IndexQuerySession,
-        system::SystemFontLibrary,
-    },
+    font::glyphs::{FaceGlyphCheck, GlyphCoverageChecker},
+    index::{IndexQuerySession, SystemFontLibrary},
     model::{FontSpecRequest, normalize_font_name},
     subtitle::{
         self, RealStyleLookup, SubtitleWarning, SubtitleWarningKind, check_hardcoded_style_suffix,

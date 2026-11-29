@@ -664,7 +664,7 @@ mod tests {
     use std::{collections::BTreeMap, fs};
 
     use crate::{
-        font::index::{
+        index::{
             canonicalize_font_root,
             schema::{
                 FontExtension, FontFaceIndexRecord, FontFileIndexRecord, FontNameRecord,

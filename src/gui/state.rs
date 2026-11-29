@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    font::index::{FontIndexInspection, IndexProgress, ScanSummary},
+    index::{FontIndexInspection, IndexProgress, ScanSummary},
     session::FontSession,
 };
 

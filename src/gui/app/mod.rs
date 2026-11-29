@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use winsafe::{self as w, co, gui, prelude::*};
 
-use crate::{font::index::FontIndexInspection, font_loader::FontSession};
+use crate::{font_loader::FontSession, index::FontIndexInspection};
 
 use super::{
     commands,

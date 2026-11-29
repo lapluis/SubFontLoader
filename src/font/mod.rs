@@ -1,8 +1,6 @@
 pub mod glyphs;
-pub mod index;
 mod names;
 pub mod style_match;
-pub mod system;
 
 pub use names::{
     FontAlias, FontFaceAnalysis, FontFileAnalysis, FontName, analyze_font_data, analyze_font_file,

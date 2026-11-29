@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use redb::{Database, ReadOnlyDatabase, ReadableDatabase, ReadableTable, TableError};
 
-use crate::{discover, font::analyze_font_file};
+use crate::font::analyze_font_file;
 
 use super::schema::{
     FORWARD_INDEX_TABLE, FontExtension, FontFileIndexRecord, META_KEY, META_TABLE, MetaRecord,
@@ -108,20 +108,39 @@ impl FontIndex {
         Ok(Self { db })
     }
 
-    pub fn scan_root(&mut self, root: &Path) -> Result<ScanSummary> {
-        self.scan_root_with_progress(root, |_| {})
+    pub fn scan_root(
+        &mut self,
+        root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
+    ) -> Result<ScanSummary> {
+        self.scan_root_with_progress(root, font_paths, scan_warnings, |_| {})
     }
 
-    pub fn scan_root_with_progress<F>(&mut self, root: &Path, on_progress: F) -> Result<ScanSummary>
+    pub fn scan_root_with_progress<F>(
+        &mut self,
+        root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
+        on_progress: F,
+    ) -> Result<ScanSummary>
     where
         F: FnMut(IndexProgress),
     {
-        self.scan_root_with_cancel(root, on_progress, &AtomicBool::new(false))
+        self.scan_root_with_cancel(
+            root,
+            font_paths,
+            scan_warnings,
+            on_progress,
+            &AtomicBool::new(false),
+        )
     }
 
     pub fn scan_root_with_cancel<F>(
         &mut self,
         root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
         mut on_progress: F,
         cancel: &AtomicBool,
     ) -> Result<ScanSummary>
@@ -135,7 +154,7 @@ impl FontIndex {
             ..ScanSummary::default()
         };
 
-        let font_paths = discover_font_paths(&root_path, &mut summary)?;
+        let font_paths = prepare_font_paths(&root_path, font_paths, scan_warnings, &mut summary)?;
         check_cancelled(cancel)?;
         let total_files = font_paths.len();
         summary.scanned_files = total_files;
@@ -161,54 +180,85 @@ impl FontIndex {
     }
 
     #[cfg(test)]
-    pub fn rebuild_root(&mut self, root: &Path) -> Result<ScanSummary> {
-        self.rebuild_root_with_progress(root, |_| {})
+    pub fn rebuild_root(
+        &mut self,
+        root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
+    ) -> Result<ScanSummary> {
+        self.rebuild_root_with_progress(root, font_paths, scan_warnings, |_| {})
     }
 
     pub fn rebuild_root_with_progress<F>(
         &mut self,
         root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
         on_progress: F,
     ) -> Result<ScanSummary>
     where
         F: FnMut(IndexProgress),
     {
-        self.rebuild_root_with_cancel(root, on_progress, &AtomicBool::new(false))
+        self.rebuild_root_with_cancel(
+            root,
+            font_paths,
+            scan_warnings,
+            on_progress,
+            &AtomicBool::new(false),
+        )
     }
 
     pub fn rebuild_root_with_cancel<F>(
         &mut self,
         root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
         on_progress: F,
         cancel: &AtomicBool,
     ) -> Result<ScanSummary>
     where
         F: FnMut(IndexProgress),
     {
-        let summary = self.scan_root_with_cancel(root, on_progress, cancel)?;
+        let summary =
+            self.scan_root_with_cancel(root, font_paths, scan_warnings, on_progress, cancel)?;
         self.set_active_font_root(&summary.root)?;
         Ok(summary)
     }
 
     #[cfg(test)]
-    pub fn update_bound_root(&mut self, root: &Path) -> Result<ScanSummary> {
-        self.update_bound_root_with_progress(root, |_| {})
+    pub fn update_bound_root(
+        &mut self,
+        root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
+    ) -> Result<ScanSummary> {
+        self.update_bound_root_with_progress(root, font_paths, scan_warnings, |_| {})
     }
 
     pub fn update_bound_root_with_progress<F>(
         &mut self,
         root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
         on_progress: F,
     ) -> Result<ScanSummary>
     where
         F: FnMut(IndexProgress),
     {
-        self.update_bound_root_with_cancel(root, on_progress, &AtomicBool::new(false))
+        self.update_bound_root_with_cancel(
+            root,
+            font_paths,
+            scan_warnings,
+            on_progress,
+            &AtomicBool::new(false),
+        )
     }
 
     pub fn update_bound_root_with_cancel<F>(
         &mut self,
         root: &Path,
+        font_paths: &[PathBuf],
+        scan_warnings: &[String],
         mut on_progress: F,
         cancel: &AtomicBool,
     ) -> Result<ScanSummary>
@@ -218,19 +268,31 @@ impl FontIndex {
         check_cancelled(cancel)?;
         let root_path = canonicalize_font_root(root)?;
         let Some(meta) = self.read_meta_record()? else {
-            return self.rebuild_root_with_cancel(&root_path, on_progress, cancel);
+            return self.rebuild_root_with_cancel(
+                &root_path,
+                font_paths,
+                scan_warnings,
+                on_progress,
+                cancel,
+            );
         };
 
         let root_text = path_to_db_text(&root_path);
         if meta.schema_version != SCHEMA_VERSION || !paths_equal_text(&meta.root_path, &root_text) {
-            return self.rebuild_root_with_cancel(&root_path, on_progress, cancel);
+            return self.rebuild_root_with_cancel(
+                &root_path,
+                font_paths,
+                scan_warnings,
+                on_progress,
+                cancel,
+            );
         }
 
         let mut summary = ScanSummary {
             root: root_path.clone(),
             ..ScanSummary::default()
         };
-        let font_paths = discover_font_paths(&root_path, &mut summary)?;
+        let font_paths = prepare_font_paths(&root_path, font_paths, scan_warnings, &mut summary)?;
         check_cancelled(cancel)?;
         let total_files = font_paths.len();
         summary.scanned_files = total_files;
@@ -729,16 +791,29 @@ fn summary_from_meta_for_root(meta: &MetaRecord, root_path: PathBuf) -> ScanSumm
     }
 }
 
-fn discover_font_paths(root: &Path, summary: &mut ScanSummary) -> Result<Vec<DiscoveredFontPath>> {
-    let (paths, warnings) = discover::discover_fonts_lossy(root, true);
-    summary.failed_files += warnings.len();
-    summary.warnings.extend(warnings);
+fn prepare_font_paths(
+    root: &Path,
+    paths: &[PathBuf],
+    scan_warnings: &[String],
+    summary: &mut ScanSummary,
+) -> Result<Vec<DiscoveredFontPath>> {
+    summary.failed_files += scan_warnings.len();
+    summary.warnings.extend(scan_warnings.iter().cloned());
 
     let mut font_paths = Vec::with_capacity(paths.len());
     for path in paths {
-        let relative_path = relative_path_text(root, &path)?;
+        let normalized_path = if path.strip_prefix(root).is_ok() {
+            path.clone()
+        } else if let Ok(canonical) = path.canonicalize() {
+            PathBuf::from(normalize_windows_verbatim_path(
+                &canonical.to_string_lossy(),
+            ))
+        } else {
+            path.clone()
+        };
+        let relative_path = relative_path_text(root, &normalized_path)?;
         font_paths.push(DiscoveredFontPath {
-            path,
+            path: normalized_path,
             relative_path,
         });
     }
@@ -982,7 +1057,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::font::index::schema::FontNameRecord;
+    use crate::index::schema::FontNameRecord;
 
     fn sample_name(value: &str) -> FontNameRecord {
         FontNameRecord {
@@ -999,7 +1074,8 @@ mod tests {
         let font_root = temp_dir.path().join("fonts");
         let db_path = temp_dir.path().join("font_index.redb");
         fs::create_dir(&font_root)?;
-        fs::write(font_root.join("broken.ttf"), b"not a font")?;
+        let broken_path = font_root.join("broken.ttf");
+        fs::write(&broken_path, b"not a font")?;
 
         let mut index = FontIndex::open(&db_path)?;
         let root_path = canonicalize_font_root(&font_root)?;
@@ -1017,7 +1093,7 @@ mod tests {
         let meta = build_meta_record(&root_path, 0, records.len() as u64);
         index.write_rebuilt_index(&meta, &records)?;
 
-        let summary = index.update_bound_root(&font_root)?;
+        let summary = index.update_bound_root(&font_root, &[broken_path], &[])?;
 
         assert_eq!(summary.failed_files, 1);
         assert_eq!(summary.indexed_files, 1);
@@ -1069,7 +1145,7 @@ mod tests {
         let mut index = FontIndex::open(&db_path)?;
         index.write_rebuilt_index(&meta, &records)?;
 
-        let summary = index.update_bound_root(&font_root)?;
+        let summary = index.update_bound_root(&font_root, &[font_path], &[])?;
 
         assert_eq!(summary.scanned_files, 1);
         assert_eq!(summary.skipped_unchanged_files, 1);
@@ -1089,10 +1165,12 @@ mod tests {
         let db_path = temp_dir.path().join("font_index.redb");
         fs::create_dir(&font_root)?;
         let mut records = BTreeMap::new();
+        let mut font_paths = Vec::new();
         for file_name in ["a.ttf", "b.ttf"] {
             let font_path = font_root.join(file_name);
             fs::write(&font_path, b"dummy")?;
             let metadata = fs::metadata(&font_path)?;
+            font_paths.push(font_path);
             records.insert(
                 file_name.to_owned(),
                 FontFileIndexRecord {
@@ -1111,9 +1189,10 @@ mod tests {
         index.write_rebuilt_index(&meta, &records)?;
 
         let mut events = Vec::new();
-        let summary = index.update_bound_root_with_progress(&font_root, |progress| {
-            events.push((progress.processed_files, progress.total_files));
-        })?;
+        let summary =
+            index.update_bound_root_with_progress(&font_root, &font_paths, &[], |progress| {
+                events.push((progress.processed_files, progress.total_files));
+            })?;
 
         assert_eq!(summary.skipped_unchanged_files, 2);
         assert_eq!(events, vec![(0, 2), (1, 2), (2, 2)]);
@@ -1157,7 +1236,7 @@ mod tests {
         let mut index = FontIndex::open(&db_path)?;
         index.write_rebuilt_index(&meta, &records)?;
 
-        let summary = index.update_bound_root(&font_root)?;
+        let summary = index.update_bound_root(&font_root, &[kept_path], &[])?;
         assert_eq!(summary.skipped_unchanged_files, 1);
         assert_eq!(summary.indexed_files, 1);
         assert_eq!(summary.unavailable_files, 1);
@@ -1175,7 +1254,8 @@ mod tests {
         let font_root = temp_dir.path().join("fonts");
         let db_path = temp_dir.path().join("font_index.redb");
         fs::create_dir(&font_root)?;
-        fs::write(font_root.join("new.ttf"), b"not a font")?;
+        let new_path = font_root.join("new.ttf");
+        fs::write(&new_path, b"not a font")?;
 
         let root_path = canonicalize_font_root(&font_root)?;
         let mut existing = BTreeMap::new();
@@ -1195,7 +1275,7 @@ mod tests {
 
         let cancel = AtomicBool::new(true);
         let err = index
-            .rebuild_root_with_cancel(&font_root, |_| {}, &cancel)
+            .rebuild_root_with_cancel(&font_root, &[new_path], &[], |_| {}, &cancel)
             .expect_err("pre-cancelled rebuild should fail");
         assert!(is_index_cancelled(&err));
 
@@ -1213,17 +1293,24 @@ mod tests {
         let db_path = temp_dir.path().join("font_index.redb");
         fs::create_dir(&font_root)?;
 
+        let mut font_paths = Vec::new();
         // Mix invalid files (fast deterministic error reporting) and, if available, a real system font.
         for i in 0..4 {
-            fs::write(font_root.join(format!("bad_{i}.ttf")), b"invalid")?;
+            let path = font_root.join(format!("bad_{i}.ttf"));
+            fs::write(&path, b"invalid")?;
+            font_paths.push(path);
         }
         let system_font = std::env::var_os("WINDIR")
             .map(|w| PathBuf::from(w).join("Fonts").join("arial.ttf"))
             .unwrap_or_default();
         let has_real_font = system_font.is_file();
         if has_real_font {
-            fs::copy(&system_font, font_root.join("arial_1.ttf"))?;
-            fs::copy(&system_font, font_root.join("arial_2.ttf"))?;
+            let arial_1 = font_root.join("arial_1.ttf");
+            let arial_2 = font_root.join("arial_2.ttf");
+            fs::copy(&system_font, &arial_1)?;
+            fs::copy(&system_font, &arial_2)?;
+            font_paths.push(arial_1);
+            font_paths.push(arial_2);
         }
 
         let expected_total = if has_real_font { 6 } else { 4 };
@@ -1234,6 +1321,8 @@ mod tests {
         let mut events = Vec::new();
         let summary = index.rebuild_root_with_cancel(
             &font_root,
+            &font_paths,
+            &[],
             |progress| events.push((progress.processed_files, progress.total_files)),
             &cancel,
         )?;
