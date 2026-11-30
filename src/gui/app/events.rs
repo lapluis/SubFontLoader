@@ -439,7 +439,7 @@ impl MainWindow {
                 _ => format!(
                     "{}\r\n{}",
                     state.index_status.status_text(),
-                    state.banner_text()
+                    state.load_status_bar_text()
                 ),
             }
         };

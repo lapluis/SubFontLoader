@@ -83,7 +83,6 @@ pub(super) struct MainWindow {
     pub(super) auto_index_chk: gui::CheckBox,
     pub(super) avoid_sys_chk: gui::CheckBox,
     pub(super) check_glyphs_chk: gui::CheckBox,
-    pub(super) banner_lbl: gui::Label,
     pub(super) filter_all_btn: gui::Button,
     pub(super) filter_loaded_btn: gui::Button,
     pub(super) filter_missing_btn: gui::Button,
@@ -215,18 +214,6 @@ impl MainWindow {
             check_glyphs,
         );
 
-        let banner_lbl = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: "",
-                position: gui::dpi(16, 115),
-                size: gui::dpi(928, 20),
-                control_style: co::SS::LEFTNOWORDWRAP | co::SS::NOPREFIX,
-                resize_behavior: (gui::Horz::Resize, gui::Vert::None),
-                ..Default::default()
-            },
-        );
-
         let filter_all_btn = filter_button(&wnd, "All", 16, 86);
         let filter_loaded_btn = filter_button(&wnd, "Loaded", 108, 108);
         let filter_missing_btn = filter_button(&wnd, "Missing", 222, 110);
@@ -238,7 +225,7 @@ impl MainWindow {
             &wnd,
             commands::BTN_RAW_TEXT_VIEW,
             824,
-            140,
+            114,
             120,
             26,
             (gui::Horz::Repos, gui::Vert::None),
@@ -249,7 +236,7 @@ impl MainWindow {
             &wnd,
             gui::ListViewOpts {
                 position: gui::dpi(16, WORKSPACE_TOP_Y),
-                size: gui::dpi(928, 472),
+                size: gui::dpi(928, 498),
                 control_style: co::LVS::REPORT | co::LVS::SHOWSELALWAYS | co::LVS::SINGLESEL,
                 control_ex_style: co::LVS_EX::FULLROWSELECT | co::LVS_EX::DOUBLEBUFFER,
                 resize_behavior: (gui::Horz::Resize, gui::Vert::Resize),
@@ -267,7 +254,7 @@ impl MainWindow {
             gui::EditOpts {
                 position: gui::dpi(16, WORKSPACE_TOP_Y),
                 width: gui::dpi_x(928),
-                height: gui::dpi_y(472),
+                height: gui::dpi_y(498),
                 control_style: co::ES::MULTILINE
                     | co::ES::AUTOVSCROLL
                     | co::ES::AUTOHSCROLL
@@ -304,7 +291,6 @@ impl MainWindow {
             auto_index_chk,
             avoid_sys_chk,
             check_glyphs_chk,
-            banner_lbl,
             filter_all_btn,
             filter_loaded_btn,
             filter_missing_btn,

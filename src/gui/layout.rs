@@ -5,7 +5,7 @@ use winsafe::{self as w, co, gui};
 use super::view_model::RowKind;
 
 pub(super) const WINDOW_SIZE: (i32, i32) = (960, 680);
-pub(super) const WORKSPACE_TOP_Y: i32 = 172;
+pub(super) const WORKSPACE_TOP_Y: i32 = 146;
 
 pub(super) fn row_colors(kind: RowKind, row_index: usize) -> (w::COLORREF, w::COLORREF) {
     let zebra = if row_index.is_multiple_of(2) {
@@ -129,7 +129,7 @@ pub(super) fn filter_button(
         wnd,
         text,
         x,
-        140,
+        114,
         width,
         26,
         (gui::Horz::None, gui::Vert::None),

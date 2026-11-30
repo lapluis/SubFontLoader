@@ -72,37 +72,22 @@ impl AppState {
         }
     }
 
-    pub fn banner_text(&self) -> String {
+    pub fn load_status_bar_text(&self) -> String {
+        if let Some(hint) = &self.status_hint {
+            return hint.clone();
+        }
+
         match &self.load_status {
-            LoadStatus::AnalyzingSubtitles => {
-                "Analyzing subtitle files, checking rules, and resolving required fonts..."
-                    .to_owned()
-            }
-            LoadStatus::LoadingFonts => "Checking and loading font files...".to_owned(),
-            LoadStatus::Loaded(view) => view.summary_banner(),
-            LoadStatus::UnloadFailed(error) => {
-                format!("Unload incomplete: {}", collapse_single_line(error))
-            }
-            LoadStatus::Failed(error) => {
-                format!("Load failed: {}", collapse_single_line(error))
-            }
             LoadStatus::Idle => {
-                if matches!(
-                    self.index_status,
-                    IndexStatus::Building { .. }
-                        | IndexStatus::Updating { .. }
-                        | IndexStatus::Inspecting
-                ) || !self.index_status.is_ready()
-                {
-                    self.index_status.status_text()
-                } else if let Some((_, notice)) = &self.last_notice {
-                    format!(
-                        "{notice}  —  Drop .ass, .ssa, .zip, .7z, or .rar files here to load fonts."
-                    )
+                if let Some((_, notice)) = &self.last_notice {
+                    notice.clone()
+                } else if self.index_status.is_ready() {
+                    "Ready — Drag & drop files here to load fonts".to_owned()
                 } else {
-                    "Ready — Drag & drop .ass, .ssa, .zip, .7z, or .rar files anywhere in this window, or use Load Files / Load Folder.".to_owned()
+                    "Load status: idle".to_owned()
                 }
             }
+            status => status.status_text(),
         }
     }
 
@@ -376,26 +361,17 @@ impl LoadStatus {
     pub fn status_text(&self) -> String {
         match self {
             Self::Idle => "Load status: idle".to_owned(),
-            Self::AnalyzingSubtitles => "Load status: analyzing subtitles".to_owned(),
-            Self::LoadingFonts => "Load status: loading fonts".to_owned(),
+            Self::AnalyzingSubtitles => "Analyzing subtitles...".to_owned(),
+            Self::LoadingFonts => "Loading fonts...".to_owned(),
             Self::Loaded(view) => {
-                let mut parts = vec![format!("{} local", view.loaded_local_font_count)];
-                if view.failed_local_font_count > 0 {
-                    parts.push(format!("{} failed", view.failed_local_font_count));
+                if view.subtitle_count == 0 && view.required_alias_count == 0 {
+                    "Direct font load".to_owned()
+                } else {
+                    format!(
+                        "Loaded {} subtitle(s), {} required font(s)",
+                        view.subtitle_count, view.required_alias_count
+                    )
                 }
-                if view.warning_count() > 0 {
-                    parts.push(format!("{} warnings", view.warning_count()));
-                }
-                parts.push(format!(
-                    "{} system skipped",
-                    view.skipped_system_alias_count
-                ));
-                parts.push(format!("{} missing", view.missing_alias_count));
-                parts.push(format!(
-                    "{} declared unused",
-                    view.declared_but_unused_alias_count
-                ));
-                format!("Load complete: {}", parts.join(", "))
             }
             Self::UnloadFailed(error) => format!("Unload failed: {error}"),
             Self::Failed(error) => format!("Load failed: {error}"),

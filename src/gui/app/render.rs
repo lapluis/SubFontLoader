@@ -46,8 +46,6 @@ impl MainWindow {
             let _ = self.font_root_edit.set_text(&font_root_text);
         }
 
-        let _ = self.banner_lbl.hwnd().SetWindowText(&state.banner_text());
-
         let next_rows = state.compute_rows();
         if state.displayed_rows != next_rows {
             state.displayed_rows = next_rows;
@@ -188,10 +186,7 @@ impl MainWindow {
 
     pub(super) fn update_status_bar(&self, state: &AppState) {
         let part0 = collapse_single_line(&state.index_status.status_text());
-        let part1 = match &state.status_hint {
-            Some(hint) => collapse_single_line(hint),
-            None => collapse_single_line(&state.load_status.status_text()),
-        };
+        let part1 = collapse_single_line(&state.load_status_bar_text());
         let part2 = state.session_status_text();
 
         let _ = self.status_bar.parts().get(0).set_text(&part0);

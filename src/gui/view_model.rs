@@ -319,39 +319,6 @@ impl SubtitleLoadView {
         }
     }
 
-    pub fn summary_banner(&self) -> String {
-        let mut parts = vec![format!(
-            "Session active: {} local loaded",
-            self.loaded_local_font_count
-        )];
-        let failed = self.failed_total_count();
-        if failed > 0 {
-            parts.push(format!("{failed} failed"));
-        }
-        let warnings = self.warning_count();
-        if warnings > 0 {
-            parts.push(format!("{warnings} warning(s)"));
-        }
-
-        if self.subtitle_count == 0 && self.required_alias_count == 0 {
-            return format!("{}  (direct font load)", parts.join("  |  "));
-        }
-
-        parts.push(format!("{} missing", self.missing_alias_count));
-        parts.push(format!(
-            "{} system skipped",
-            self.skipped_system_alias_count
-        ));
-        parts.push(format!("{} unused", self.declared_but_unused_alias_count));
-
-        format!(
-            "{}  ({} subtitle file(s), {} required font(s))",
-            parts.join("  |  "),
-            self.subtitle_count,
-            self.required_alias_count
-        )
-    }
-
     pub fn rows(&self, filter: ResultFilter) -> Vec<ResultRow> {
         let mut rows = Vec::new();
 
@@ -730,9 +697,6 @@ mod tests {
         assert_eq!(view.count_for_filter(super::ResultFilter::SystemSkipped), 1);
         assert_eq!(view.count_for_filter(super::ResultFilter::Unused), 1);
         assert_eq!(view.rows(super::ResultFilter::Warnings).len(), 1);
-        assert!(view.summary_banner().contains("1 local loaded"));
-        assert!(view.summary_banner().contains("2 failed"));
-        assert!(view.summary_banner().contains("1 warning(s)"));
     }
 
     #[test]
