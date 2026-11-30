@@ -3,50 +3,76 @@ name: CI
 on:
   push:
     branches: [master, main]
-    tags: ["v*"]
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  quality:
+    name: Format, test, and lint
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Run tests
-        run: cargo test --all-targets
 
-  release-artifacts:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: check
-    runs-on: windows-latest
+      - name: Run tests
+        run: cargo test --locked --all-targets
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  check-release-tag:
+    name: Check for release tag
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
-          targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release binaries
-        run: cargo build --profile production --target x86_64-pc-windows-msvc
-      - name: Package release archive
-        shell: pwsh
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Check whether this commit is a release
+        id: check
+        shell: bash
         run: |
-          $stage = "release-stage"
-          New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/production/*.exe" $stage
-          Copy-Item "README.md", "LICENSE" $stage
-          $tag = $env:GITHUB_REF_NAME
-          Compress-Archive -Path "$stage/*" -DestinationPath "SubFontLoader-$tag-windows-x86_64.zip" -Force
-      - uses: actions/upload-artifact@v4
-        with:
-          name: SubFontLoader-${{ github.ref_name }}-windows-x86_64
-          path: SubFontLoader-${{ github.ref_name }}-windows-x86_64.zip
+          set -euo pipefail
+
+          PACKAGE_VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          EXPECTED_TAG="v${PACKAGE_VERSION}"
+
+          if git tag --points-at "$GITHUB_SHA" --list "$EXPECTED_TAG" | grep -Fxq -- "$EXPECTED_TAG"; then
+            echo "Current commit has release tag '$EXPECTED_TAG'; skipping the duplicate CI build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Current commit has no matching release tag; running CI build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: [quality, check-release-tag]
+    if: needs.check-release-tag.outputs.should_build == 'true'
+    uses: ./.github/workflows/_build.yml
+    with:
+      bin_name: SubFontLoader
+      release_tag: ""

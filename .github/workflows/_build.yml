@@ -1,0 +1,73 @@
+name: _build
+
+on:
+  workflow_call:
+    inputs:
+      bin_name:
+        required: true
+        type: string
+      release_tag:
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BIN_NAME: ${{ inputs.bin_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-matrix:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          fetch-tags: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked --profile production --target ${{ matrix.target }}
+
+      - name: Prepare binary
+        id: prepare_binary
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "${{ inputs.release_tag }}" ]; then
+            STAGING="${{ env.BIN_NAME }}_${{ github.sha }}_${{ matrix.target }}"
+          else
+            STAGING="${{ env.BIN_NAME }}_${{ inputs.release_tag }}_${{ matrix.target }}"
+          fi
+
+          cp "target/${{ matrix.target }}/production/${{ env.BIN_NAME }}.exe" "target/$STAGING.exe"
+          echo "asset=target/$STAGING.exe" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.BIN_NAME }}-${{ matrix.target }}
+          path: ${{ steps.prepare_binary.outputs.asset }}
+          if-no-files-found: error
