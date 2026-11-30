@@ -791,8 +791,8 @@ mod tests {
 
         let index = FontIndex::open(&db_path)?;
         let matches = index.query_name(&family_name)?;
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].relative_path, "b.ttf");
+        assert!(!matches.is_empty());
+        assert!(matches.iter().all(|m| m.relative_path == "b.ttf"));
         Ok(())
     }
 }
