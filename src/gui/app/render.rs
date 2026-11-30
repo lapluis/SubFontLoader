@@ -111,7 +111,7 @@ impl MainWindow {
             commands::BTN_LOAD_SUBTITLE_FILES.to_owned()
         };
         let _ = self.load_btn.hwnd().SetWindowText(&load_button_text);
-        self.wnd.hwnd().DragAcceptFiles(idle && !has_active_load);
+        self.wnd.hwnd().DragAcceptFiles(idle);
         self.change_dir_btn.hwnd().EnableWindow(idle);
         self.update_btn
             .hwnd()

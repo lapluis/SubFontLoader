@@ -219,12 +219,17 @@ impl MainWindow {
         let app = self.clone();
         let state_for_drop = Arc::clone(&state);
         self.wnd.on().wm_drop_files(move |params| {
-            let reject_drop = {
-                let state = state_for_drop.lock().unwrap();
-                state.is_busy || state.has_active_load()
-            };
-            if reject_drop {
-                return Ok(());
+            {
+                let mut state = state_for_drop.lock().unwrap();
+                if state.is_busy {
+                    return Ok(());
+                }
+                if state.has_active_load() {
+                    state.status_hint =
+                        Some("Unload the current fonts before loading new files".to_owned());
+                    app.update_status_bar(&state);
+                    return Ok(());
+                }
             }
 
             let dropped_paths = params
