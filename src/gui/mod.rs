@@ -1,4 +1,6 @@
 mod app;
+#[cfg(feature = "collation")]
+pub mod collation;
 mod commands;
 mod config;
 mod dialogs;

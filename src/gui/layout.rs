@@ -32,6 +32,11 @@ pub(super) fn row_colors(kind: RowKind, row_index: usize) -> (w::COLORREF, w::CO
             w::COLORREF::from_rgb(0xF4, 0xF3, 0xFF),
         ),
         RowKind::SystemSkipped => (w::COLORREF::from_rgb(0x34, 0x40, 0x54), zebra),
+        #[cfg(feature = "collation")]
+        RowKind::UnusedFile => (
+            w::COLORREF::from_rgb(0x85, 0x4D, 0x0E),
+            w::COLORREF::from_rgb(0xFE, 0xFC, 0xE8),
+        ),
         RowKind::Unused => (w::COLORREF::from_rgb(0x66, 0x70, 0x85), zebra),
         RowKind::Info => (w::COLORREF::from_rgb(0x1D, 0x29, 0x39), zebra),
     }
@@ -125,11 +130,21 @@ pub(super) fn filter_button(
     x: i32,
     width: i32,
 ) -> gui::Button {
+    filter_button_at(wnd, text, x, 114, width)
+}
+
+pub(super) fn filter_button_at(
+    wnd: &gui::WindowMain,
+    text: &'static str,
+    x: i32,
+    y: i32,
+    width: i32,
+) -> gui::Button {
     button(
         wnd,
         text,
         x,
-        114,
+        y,
         width,
         26,
         (gui::Horz::None, gui::Vert::None),

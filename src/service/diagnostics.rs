@@ -46,6 +46,14 @@ pub(super) fn collect_subtitle_diagnostics(
     out: &mut Vec<CheckWarning>,
 ) {
     let lookup = CombinedStyleLookup { query, system_lib };
+    collect_subtitle_diagnostics_with_lookup(report, &lookup, out);
+}
+
+pub(super) fn collect_subtitle_diagnostics_with_lookup(
+    report: &subtitle::SubtitleFontReport,
+    lookup: &dyn RealStyleLookup,
+    out: &mut Vec<CheckWarning>,
+) {
     let mut seen_global_compat = HashSet::<(String, String)>::new();
 
     for (sub_path, usage) in &report.files {
@@ -62,10 +70,10 @@ pub(super) fn collect_subtitle_diagnostics(
             }
         }
 
-        // Dynamic hardcoded style-suffix check against local FontIndex & SystemFontLibrary
+        // Dynamic hardcoded style-suffix check against available font collection
         for ctx in &usage.used_contexts {
             if let Some((suffix, base, tag_hint)) =
-                check_hardcoded_style_suffix(&ctx.font_name, Some(&lookup))
+                check_hardcoded_style_suffix(&ctx.font_name, Some(lookup))
             {
                 let message = format!(
                     "Hardcoded '{suffix}' suffix on family with real style face; prefer '{base}' with {tag_hint}"

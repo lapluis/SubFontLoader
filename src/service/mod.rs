@@ -1,3 +1,4 @@
+mod collation;
 mod diagnostics;
 mod session;
 
@@ -31,6 +32,10 @@ pub use crate::{
     },
     model::normalize_font_name,
     scanner::DroppedInputKind,
+};
+pub use collation::{
+    CollationOptions, CollationOutcome, CollationUnusedFontFile, CollationUsedFontFile,
+    collate_subtitles_and_fonts, collate_subtitles_and_fonts_with_progress,
 };
 pub use session::ManagedFontSession;
 

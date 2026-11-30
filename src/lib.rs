@@ -130,6 +130,8 @@ mod architecture_tests {
                 return None;
             }
             Some(stem.to_owned())
+        } else if first == "bin" {
+            None
         } else {
             Some(first.to_owned())
         }

@@ -14,5 +14,13 @@ fn main() {
             "cargo:rustc-link-arg-bin=SubFontLoader=/MANIFESTINPUT:{}",
             manifest_path.display()
         );
+
+        if env::var_os("CARGO_FEATURE_COLLATION").is_some() {
+            println!("cargo:rustc-link-arg-bin=SubFontChecker=/MANIFEST:EMBED");
+            println!(
+                "cargo:rustc-link-arg-bin=SubFontChecker=/MANIFESTINPUT:{}",
+                manifest_path.display()
+            );
+        }
     }
 }

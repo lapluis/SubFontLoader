@@ -66,12 +66,52 @@ pub(super) fn copy_to_clipboard(owner: &w::HWND, text: &str) -> w::SysResult<()>
     Ok(())
 }
 
+#[cfg(feature = "collation")]
+pub(super) fn choose_collation_files(owner: &w::HWND) -> w::AnyResult<Vec<PathBuf>> {
+    let dialog = create_open_dialog()?;
+    dialog.SetOptions(
+        dialog.GetOptions()?
+            | co::FOS::FORCEFILESYSTEM
+            | co::FOS::FILEMUSTEXIST
+            | co::FOS::PATHMUSTEXIST
+            | co::FOS::ALLOWMULTISELECT
+            | co::FOS::NOCHANGEDIR,
+    )?;
+    dialog.SetTitle("Choose Subtitles, Fonts, or Archives")?;
+    dialog.SetFileTypes(&[
+        (
+            "Subtitles, fonts, and archives",
+            "*.ass;*.ssa;*.ttf;*.otf;*.ttc;*.otc;*.zip;*.7z;*.rar",
+        ),
+        ("Subtitle files", "*.ass;*.ssa"),
+        ("Font files", "*.ttf;*.otf;*.ttc;*.otc"),
+        ("Archive files", "*.zip;*.7z;*.rar"),
+        ("All files", "*.*"),
+    ])?;
+    dialog.SetFileTypeIndex(1)?;
+
+    if !dialog.Show(owner)? {
+        return Ok(Vec::new());
+    }
+
+    let mut paths = Vec::new();
+    for item in dialog.GetResults()?.iter()? {
+        paths.push(PathBuf::from(item?.GetDisplayName(co::SIGDN::FILESYSPATH)?));
+    }
+    Ok(paths)
+}
+
 pub(super) fn show_message(owner: &w::HWND, message: &str) {
     let _ = owner.MessageBox(
         message,
         commands::APP_TITLE,
         co::MB::OK | co::MB::ICONINFORMATION,
     );
+}
+
+#[cfg(feature = "collation")]
+pub(super) fn show_message_with_title(owner: &w::HWND, title: &str, message: &str) {
+    let _ = owner.MessageBox(message, title, co::MB::OK | co::MB::ICONINFORMATION);
 }
 
 fn create_open_dialog() -> w::AnyResult<w::IFileOpenDialog> {

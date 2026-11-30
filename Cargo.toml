@@ -13,6 +13,14 @@ path = "src/lib.rs"
 name = "SubFontLoader"
 path = "src/main.rs"
 
+[[bin]]
+name = "SubFontChecker"
+path = "src/bin/sub_font_checker.rs"
+required-features = ["collation"]
+
+[features]
+collation = []
+
 [dependencies]
 anyhow = "1.0.102"
 bincode = { version = "2.0.1", features = ["serde"] }

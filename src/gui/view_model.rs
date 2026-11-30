@@ -26,6 +26,8 @@ pub enum RowKind {
     Warning,
     Failed,
     SystemSkipped,
+    #[cfg(feature = "collation")]
+    UnusedFile,
     Unused,
     Info,
 }

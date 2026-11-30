@@ -158,6 +158,134 @@ pub struct PreparedSubtitleInputs {
     _extractions: Vec<ArchiveExtraction>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollationFontInput {
+    pub path: PathBuf,
+    pub display_path: String,
+}
+
+pub struct PreparedCollationInputs {
+    pub subtitles: Vec<PathBuf>,
+    pub fonts: Vec<CollationFontInput>,
+    pub warnings: Vec<String>,
+    _extractions: Vec<ArchiveExtraction>,
+}
+
+pub fn prepare_collation_inputs<I, P>(inputs: I) -> Result<PreparedCollationInputs>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+{
+    let mut subtitles = BTreeSet::new();
+    let mut fonts_by_path = std::collections::BTreeMap::<PathBuf, String>::new();
+    let mut warnings = Vec::new();
+    let mut extractions = Vec::new();
+
+    for input in inputs {
+        let input = input.as_ref();
+
+        if !input.exists() {
+            warnings.push(format!("input does not exist: {}", input.display()));
+            continue;
+        }
+
+        if input.is_file() {
+            if is_supported_subtitle(input) {
+                subtitles.insert(input.to_path_buf());
+            } else if is_supported_font(input) {
+                fonts_by_path
+                    .entry(input.to_path_buf())
+                    .or_insert_with(|| input.display().to_string());
+            } else if archive::is_supported_archive(input) {
+                let archive_label = input
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| input.display().to_string());
+                let extraction = archive::extract_to_temp(input)
+                    .with_context(|| format!("failed to extract archive {}", input.display()))?;
+                discover_collation_files_in_dir(
+                    extraction.root(),
+                    Some(&archive_label),
+                    &mut subtitles,
+                    &mut fonts_by_path,
+                    &mut warnings,
+                );
+                extractions.push(extraction);
+            } else {
+                warnings.push(format!("unsupported input ignored: {}", input.display()));
+            }
+            continue;
+        }
+
+        if input.is_dir() {
+            discover_collation_files_in_dir(
+                input,
+                None,
+                &mut subtitles,
+                &mut fonts_by_path,
+                &mut warnings,
+            );
+        } else {
+            warnings.push(format!(
+                "input is not a file or directory: {}",
+                input.display()
+            ));
+        }
+    }
+
+    let fonts = fonts_by_path
+        .into_iter()
+        .map(|(path, display_path)| CollationFontInput { path, display_path })
+        .collect();
+
+    Ok(PreparedCollationInputs {
+        subtitles: subtitles.into_iter().collect(),
+        fonts,
+        warnings,
+        _extractions: extractions,
+    })
+}
+
+fn discover_collation_files_in_dir(
+    root: &Path,
+    archive_prefix: Option<&str>,
+    subtitles: &mut BTreeSet<PathBuf>,
+    fonts_by_path: &mut std::collections::BTreeMap<PathBuf, String>,
+    warnings: &mut Vec<String>,
+) {
+    for entry in WalkDir::new(root) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warnings.push(format!("failed to scan {}: {error}", root.display()));
+                continue;
+            }
+        };
+
+        if !entry.file_type().is_file() {
+            continue;
+        }
+
+        let path = entry.path();
+        if is_supported_subtitle(path) {
+            subtitles.insert(path.to_path_buf());
+        } else if is_supported_font(path) {
+            let display = match archive_prefix {
+                Some(prefix) => {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    format!("{prefix}/{rel}")
+                }
+                None => path.display().to_string(),
+            };
+            fonts_by_path.entry(path.to_path_buf()).or_insert(display);
+        }
+    }
+}
+
 pub fn prepare_subtitle_inputs<I, P>(inputs: I) -> Result<PreparedSubtitleInputs>
 where
     I: IntoIterator<Item = P>,
@@ -402,6 +530,45 @@ mod tests {
             .expect("mixed archive should fail");
         assert!(mixed_err.to_string().contains("unsupported entry"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_collation_inputs_collects_mixed_subtitles_fonts_dirs_and_archives() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let direct_sub = temp_dir.path().join("ep01.ass");
+        let direct_font = temp_dir.path().join("Direct.ttf");
+        fs::write(&direct_sub, b"[Events]\n")?;
+        fs::write(&direct_font, b"dummy font")?;
+
+        let bundle_dir = temp_dir.path().join("bundle");
+        fs::create_dir_all(bundle_dir.join("Fonts"))?;
+        fs::write(bundle_dir.join("ep02.ssa"), b"[Events]\n")?;
+        fs::write(bundle_dir.join("Fonts").join("Nested.otf"), b"dummy font")?;
+
+        let pack_zip = temp_dir.path().join("pack.zip");
+        {
+            let file = File::create(&pack_zip)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("subs/ep03.ass", options)?;
+            writer.write_all(b"[Events]\n")?;
+            writer.start_file("fonts/PackFont.ttc", options)?;
+            writer.write_all(b"dummy font")?;
+            writer.finish()?;
+        }
+
+        let prepared =
+            prepare_collation_inputs([&direct_sub, &direct_font, &bundle_dir, &pack_zip])?;
+        assert_eq!(prepared.subtitles.len(), 3);
+        assert_eq!(prepared.fonts.len(), 3);
+        assert!(prepared.warnings.is_empty());
+        assert!(
+            prepared
+                .fonts
+                .iter()
+                .any(|f| f.display_path == "pack.zip/fonts/PackFont.ttc")
+        );
         Ok(())
     }
 }
