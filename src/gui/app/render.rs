@@ -61,6 +61,12 @@ impl MainWindow {
     }
 
     fn sync_result_list(&self, state: &AppState) {
+        {
+            let mut row_kinds = self.row_kinds.lock().unwrap();
+            row_kinds.clear();
+            row_kinds.extend(state.displayed_rows.iter().map(|row| row.kind));
+        }
+
         self.result_list.set_redraw(false);
         let _ = self.result_list.items().delete_all();
         for row in &state.displayed_rows {
@@ -77,6 +83,7 @@ impl MainWindow {
         }
         self.result_list.set_redraw(true);
         let _ = self.result_list.cols().get(3).set_width_to_fill();
+        let _ = self.result_list.hwnd().InvalidateRect(None, true);
     }
 
     fn sync_workspace_visibility(&self, show_raw_text: bool) {

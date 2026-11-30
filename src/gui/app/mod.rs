@@ -96,6 +96,7 @@ pub(super) struct MainWindow {
     pub(super) result_list: gui::ListView,
     pub(super) result_edit: gui::Edit,
     pub(super) status_bar: gui::StatusBar,
+    pub(super) row_kinds: Arc<Mutex<Vec<RowKind>>>,
     pub(super) active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
@@ -319,6 +320,7 @@ impl MainWindow {
             result_list,
             result_edit,
             status_bar,
+            row_kinds: Arc::new(Mutex::new(Vec::new())),
             active_cancel: Arc::new(Mutex::new(None)),
         };
 

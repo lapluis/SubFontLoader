@@ -168,17 +168,14 @@ impl MainWindow {
             Ok(())
         });
 
-        let state_for_draw = Arc::clone(&state);
+        let row_kinds_for_draw = Arc::clone(&self.row_kinds);
         self.result_list
             .on()
             .nm_custom_draw(move |params| match params.mcd.dwDrawStage {
                 co::CDDS::PREPAINT => Ok(co::CDRF::NOTIFYITEMDRAW),
                 co::CDDS::ITEMPREPAINT => {
                     let row_index = params.mcd.dwItemSpec;
-                    let kind = state_for_draw
-                        .try_lock()
-                        .ok()
-                        .and_then(|state| state.displayed_rows.get(row_index).map(|row| row.kind));
+                    let kind = row_kinds_for_draw.lock().unwrap().get(row_index).copied();
                     if let Some(kind) = kind {
                         let (fg, bg) = row_colors(kind, row_index);
                         params.clrText = fg;
