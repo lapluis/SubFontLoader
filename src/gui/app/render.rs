@@ -113,7 +113,9 @@ impl MainWindow {
         let _ = self.load_btn.hwnd().SetWindowText(&load_button_text);
         self.wnd.hwnd().DragAcceptFiles(idle && !has_active_load);
         self.change_dir_btn.hwnd().EnableWindow(idle);
-        self.update_btn.hwnd().EnableWindow(idle);
+        self.update_btn
+            .hwnd()
+            .EnableWindow(idle && !has_active_load);
         self.load_btn
             .hwnd()
             .EnableWindow(idle && (has_active_load || state.index_status.is_ready()));

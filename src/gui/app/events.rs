@@ -65,12 +65,18 @@ impl MainWindow {
         let app = self.clone();
         let state_for_update = Arc::clone(&state);
         self.update_btn.on().bn_clicked(move || {
-            app.start_index_task(
-                Arc::clone(&state_for_update),
-                IndexStatus::updating(),
-                make_update_task(&state_for_update),
-                None,
-            );
+            let blocked = {
+                let state = state_for_update.lock().unwrap();
+                state.is_busy || state.has_active_load()
+            };
+            if !blocked {
+                app.start_index_task(
+                    Arc::clone(&state_for_update),
+                    IndexStatus::updating(),
+                    make_update_task(&state_for_update),
+                    None,
+                );
+            }
             Ok(())
         });
 
