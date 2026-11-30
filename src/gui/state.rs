@@ -188,7 +188,6 @@ pub enum IndexStatus {
         total_files: usize,
     },
     Ready {
-        font_root: PathBuf,
         scanned_files: usize,
         indexed_files: usize,
         failed_files: usize,
@@ -249,7 +248,6 @@ impl IndexStatus {
 
     pub fn from_summary(summary: &ScanSummary) -> Self {
         Self::Ready {
-            font_root: summary.root.clone(),
             scanned_files: summary.scanned_files,
             indexed_files: summary.indexed_files,
             failed_files: summary.failed_files,
@@ -334,7 +332,6 @@ impl IndexStatus {
                 }
             }
             Self::Ready {
-                font_root,
                 scanned_files,
                 indexed_files,
                 failed_files,
@@ -342,18 +339,11 @@ impl IndexStatus {
             } => {
                 if *failed_files > 0 {
                     format!(
-                        "Index ready: {} available, {} indexed ({} failed) under {}",
-                        scanned_files,
-                        indexed_files,
-                        failed_files,
-                        font_root.display()
+                        "Index ready: {scanned_files} available, {indexed_files} indexed ({failed_files} failed)"
                     )
                 } else {
                     format!(
-                        "Index ready: {} available file(s), {} indexed file(s) under {}",
-                        scanned_files,
-                        indexed_files,
-                        font_root.display()
+                        "Index ready: {scanned_files} available file(s), {indexed_files} indexed file(s)"
                     )
                 }
             }
