@@ -17,3 +17,4 @@ pub const BTN_TABLE_VIEW: &str = "Table View";
 
 pub const CHK_AVOID_SYSTEM_FONTS: &str = "Skip system-installed fonts";
 pub const CHK_CHECK_MISSING_GLYPHS: &str = "Check missing glyphs";
+pub const CHK_SKIP_ZERO_DURATION: &str = "Skip zero-duration lines";

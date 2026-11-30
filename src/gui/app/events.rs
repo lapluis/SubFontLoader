@@ -148,6 +148,16 @@ impl MainWindow {
             Ok(())
         });
 
+        let app = self.clone();
+        let state_for_skip_zero = Arc::clone(&state);
+        self.skip_zero_chk.on().bn_clicked(move || {
+            let checked = app.skip_zero_chk.is_checked();
+            app.update_config_flag(&state_for_skip_zero, |config| {
+                config.skip_zero_duration_lines = checked;
+            });
+            Ok(())
+        });
+
         let row_kinds_for_draw = Arc::clone(&self.row_kinds);
         self.result_list
             .on()

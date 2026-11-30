@@ -82,6 +82,7 @@ pub(super) struct MainWindow {
     pub(super) progress_bar: gui::ProgressBar,
     pub(super) avoid_sys_chk: gui::CheckBox,
     pub(super) check_glyphs_chk: gui::CheckBox,
+    pub(super) skip_zero_chk: gui::CheckBox,
     pub(super) filter_all_btn: gui::Button,
     pub(super) filter_loaded_btn: gui::Button,
     pub(super) filter_missing_btn: gui::Button,
@@ -102,11 +103,12 @@ impl MainWindow {
         state: Arc<Mutex<AppState>>,
         startup_inputs: Vec<PathBuf>,
     ) -> w::AnyResult<i32> {
-        let (avoid_system, check_glyphs) = {
+        let (avoid_system, check_glyphs, skip_zero_duration) = {
             let state = state.lock().unwrap();
             (
                 state.config.avoid_system_fonts,
                 state.config.check_missing_glyphs,
+                state.config.skip_zero_duration_lines,
             )
         };
 
@@ -210,6 +212,14 @@ impl MainWindow {
             195,
             check_glyphs,
         );
+        let skip_zero_chk = check_box(
+            &wnd,
+            commands::CHK_SKIP_ZERO_DURATION,
+            517,
+            85,
+            210,
+            skip_zero_duration,
+        );
 
         let filter_all_btn = filter_button(&wnd, "All", 16, 86);
         let filter_loaded_btn = filter_button(&wnd, "Loaded", 108, 108);
@@ -287,6 +297,7 @@ impl MainWindow {
             progress_bar,
             avoid_sys_chk,
             check_glyphs_chk,
+            skip_zero_chk,
             filter_all_btn,
             filter_loaded_btn,
             filter_missing_btn,

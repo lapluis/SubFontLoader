@@ -150,8 +150,11 @@ impl MainWindow {
             .set_check(state.config.avoid_system_fonts);
         self.check_glyphs_chk
             .set_check(state.config.check_missing_glyphs);
+        self.skip_zero_chk
+            .set_check(state.config.skip_zero_duration_lines);
         self.avoid_sys_chk.hwnd().EnableWindow(idle);
         self.check_glyphs_chk.hwnd().EnableWindow(idle);
+        self.skip_zero_chk.hwnd().EnableWindow(idle);
     }
 
     fn update_progress_bar(&self, state: &AppState) {
