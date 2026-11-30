@@ -41,9 +41,25 @@ impl FontSession {
     where
         I: IntoIterator<Item = PathBuf>,
     {
+        self.load_fonts_with_progress(paths, |_, _| {})
+    }
+
+    pub fn load_fonts_with_progress<I, F>(
+        &mut self,
+        paths: I,
+        mut on_progress: F,
+    ) -> Result<LoadSummary>
+    where
+        I: IntoIterator<Item = PathBuf>,
+        F: FnMut(usize, usize),
+    {
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        let total = paths.len();
         let mut summary = LoadSummary::default();
 
-        for path in paths {
+        on_progress(0, total);
+
+        for (idx, path) in paths.into_iter().enumerate() {
             match windows::add_font_resource(&path) {
                 Ok(_) => {
                     let loaded = LoadedFont { path };
@@ -55,6 +71,7 @@ impl FontSession {
                     error: format!("{error:#}"),
                 }),
             }
+            on_progress(idx + 1, total);
         }
 
         if !summary.loaded.is_empty() {
@@ -66,7 +83,14 @@ impl FontSession {
     }
 
     pub fn unload_all(&mut self) -> Result<UnloadSummary> {
-        let summary = self.unload_each(windows::remove_font_resource);
+        self.unload_all_with_progress(|_, _| {})
+    }
+
+    pub fn unload_all_with_progress<F>(&mut self, on_progress: F) -> Result<UnloadSummary>
+    where
+        F: FnMut(usize, usize),
+    {
+        let summary = self.unload_each_with_progress(windows::remove_font_resource, on_progress);
 
         if !summary.unloaded.is_empty() || !summary.failed.is_empty() {
             windows::broadcast_font_change()
@@ -76,17 +100,37 @@ impl FontSession {
         Ok(summary)
     }
 
-    fn unload_each<F>(&mut self, mut remove: F) -> UnloadSummary
+    #[cfg(test)]
+    fn unload_each<F>(&mut self, remove: F) -> UnloadSummary
     where
         F: FnMut(&Path) -> Result<()>,
     {
+        self.unload_each_with_progress(remove, |_, _| {})
+    }
+
+    fn unload_each_with_progress<F, P>(
+        &mut self,
+        mut remove: F,
+        mut on_progress: P,
+    ) -> UnloadSummary
+    where
+        F: FnMut(&Path) -> Result<()>,
+        P: FnMut(usize, usize),
+    {
         let loaded = std::mem::take(&mut self.loaded);
+        let total = loaded.len();
+        let mut remaining = total;
         let mut summary = UnloadSummary::default();
-        let mut retained = Vec::with_capacity(loaded.len());
+        let mut retained = Vec::with_capacity(total);
+
+        on_progress(remaining, total);
 
         for font in loaded.into_iter().rev() {
             match remove(&font.path) {
-                Ok(()) => summary.unloaded.push(font),
+                Ok(()) => {
+                    remaining = remaining.saturating_sub(1);
+                    summary.unloaded.push(font);
+                }
                 Err(error) => {
                     summary.failed.push(FailedFont {
                         path: font.path.clone(),
@@ -95,6 +139,7 @@ impl FontSession {
                     retained.push(font);
                 }
             }
+            on_progress(remaining, total);
         }
 
         retained.reverse();
@@ -203,5 +248,41 @@ mod tests {
                 &PathBuf::from("c.ttf"),
             ]
         );
+    }
+
+    #[test]
+    fn unload_progress_retracts_from_total_to_remaining() {
+        let mut session = session_with(&["a.ttf", "b.ttf", "c.ttf"]);
+        let mut events = Vec::new();
+
+        session.unload_each_with_progress(
+            |path| {
+                if path == Path::new("a.ttf") {
+                    anyhow::bail!("in use");
+                }
+                Ok(())
+            },
+            |remaining, total| events.push((remaining, total)),
+        );
+
+        assert_eq!(events, vec![(3, 3), (2, 3), (1, 3), (1, 3)]);
+    }
+
+    #[test]
+    fn load_progress_reports_each_attempt() -> Result<()> {
+        let mut session = FontSession::new();
+        let mut events = Vec::new();
+
+        let summary = session.load_fonts_with_progress(
+            vec![
+                PathBuf::from("missing_a.ttf"),
+                PathBuf::from("missing_b.ttf"),
+            ],
+            |processed, total| events.push((processed, total)),
+        )?;
+
+        assert_eq!(summary.failed.len(), 2);
+        assert_eq!(events, vec![(0, 2), (1, 2), (2, 2)]);
+        Ok(())
     }
 }

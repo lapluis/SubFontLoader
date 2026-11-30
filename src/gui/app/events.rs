@@ -294,6 +294,7 @@ impl MainWindow {
             state.load_status = LoadStatus::Idle;
             state.last_notice = None;
             state.status_hint = None;
+            state.progress = None;
             state.is_busy = true;
             let _ = self.set_report_text("");
             self.update_ui(&mut state);
@@ -320,6 +321,7 @@ impl MainWindow {
             let mut state = state.lock().unwrap();
             state.index_status = status;
             state.status_hint = None;
+            state.progress = None;
             state.is_busy = true;
             self.update_ui(&mut state);
         }
@@ -345,6 +347,7 @@ impl MainWindow {
                     DroppedInputKind::FontFiles => {
                         state.load_status = LoadStatus::LoadingFonts;
                         state.status_hint = None;
+                        state.progress = None;
                         state.is_busy = true;
                         self.update_ui(&mut state);
 
@@ -356,6 +359,7 @@ impl MainWindow {
                     DroppedInputKind::FontArchive => {
                         state.load_status = LoadStatus::LoadingFonts;
                         state.status_hint = None;
+                        state.progress = None;
                         state.is_busy = true;
                         self.update_ui(&mut state);
 
@@ -374,6 +378,7 @@ impl MainWindow {
                         } else {
                             state.load_status = LoadStatus::AnalyzingSubtitles;
                             state.status_hint = None;
+                            state.progress = None;
                             state.is_busy = true;
                             self.update_ui(&mut state);
 
@@ -407,9 +412,11 @@ impl MainWindow {
                 return;
             }
 
+            let loaded = state.loaded_font_count();
             state.is_busy = true;
             state.load_status = LoadStatus::Idle;
             state.status_hint = None;
+            state.set_progress(loaded, loaded);
             self.update_ui(&mut state);
 
             GuiTask::UnloadFonts {

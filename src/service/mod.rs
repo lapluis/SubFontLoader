@@ -214,6 +214,27 @@ pub fn resolve_and_load_subtitles_with_options(
     options: SubtitleResolveOptions,
     session: &mut ManagedFontSession,
 ) -> Result<SubtitleLoadOutcome> {
+    resolve_and_load_subtitles_with_progress(
+        inputs,
+        font_root,
+        db_path,
+        options,
+        session,
+        |_, _| {},
+    )
+}
+
+pub fn resolve_and_load_subtitles_with_progress<F>(
+    inputs: &[PathBuf],
+    font_root: &Path,
+    db_path: &Path,
+    options: SubtitleResolveOptions,
+    session: &mut ManagedFontSession,
+    on_progress: F,
+) -> Result<SubtitleLoadOutcome>
+where
+    F: FnMut(usize, usize),
+{
     ensure_index_ready(font_root, db_path)?;
 
     let prepared =
@@ -410,7 +431,7 @@ pub fn resolve_and_load_subtitles_with_options(
     }
 
     let load_summary = session
-        .load_fonts(resolve_report.unique_font_paths.clone())
+        .load_fonts_with_progress(resolve_report.unique_font_paths.clone(), on_progress)
         .context("failed to load resolved local fonts")?;
 
     Ok(SubtitleLoadOutcome {
@@ -430,6 +451,17 @@ pub fn load_direct_font_files(
     paths: &[PathBuf],
     session: &mut ManagedFontSession,
 ) -> Result<DirectFontLoadOutcome> {
+    load_direct_font_files_with_progress(paths, session, |_, _| {})
+}
+
+pub fn load_direct_font_files_with_progress<F>(
+    paths: &[PathBuf],
+    session: &mut ManagedFontSession,
+    on_progress: F,
+) -> Result<DirectFontLoadOutcome>
+where
+    F: FnMut(usize, usize),
+{
     if paths.is_empty() {
         bail!("no font files were provided");
     }
@@ -575,7 +607,7 @@ pub fn load_direct_font_files(
     }
 
     let load_summary = session
-        .load_fonts(valid_paths)
+        .load_fonts_with_progress(valid_paths, on_progress)
         .context("failed to load font files")?;
 
     let loaded_groups = load_summary
@@ -599,8 +631,19 @@ pub fn load_direct_font_archive(
     archive_path: &Path,
     session: &mut ManagedFontSession,
 ) -> Result<DirectFontLoadOutcome> {
+    load_direct_font_archive_with_progress(archive_path, session, |_, _| {})
+}
+
+pub fn load_direct_font_archive_with_progress<F>(
+    archive_path: &Path,
+    session: &mut ManagedFontSession,
+    on_progress: F,
+) -> Result<DirectFontLoadOutcome>
+where
+    F: FnMut(usize, usize),
+{
     let prepared = scanner::prepare_direct_font_archive(archive_path)?;
-    let outcome = load_direct_font_files(&prepared.paths, session)?;
+    let outcome = load_direct_font_files_with_progress(&prepared.paths, session, on_progress)?;
 
     if session.loaded_count() > 0 {
         session.attach_extractions(prepared.extractions);

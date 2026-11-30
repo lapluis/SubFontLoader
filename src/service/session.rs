@@ -34,8 +34,27 @@ impl ManagedFontSession {
         self.session.load_fonts(paths)
     }
 
+    pub fn load_fonts_with_progress<I, F>(
+        &mut self,
+        paths: I,
+        on_progress: F,
+    ) -> Result<LoadSummary>
+    where
+        I: IntoIterator<Item = PathBuf>,
+        F: FnMut(usize, usize),
+    {
+        self.session.load_fonts_with_progress(paths, on_progress)
+    }
+
     pub fn unload_all(&mut self) -> Result<UnloadSummary> {
-        let summary = self.session.unload_all()?;
+        self.unload_all_with_progress(|_, _| {})
+    }
+
+    pub fn unload_all_with_progress<F>(&mut self, on_progress: F) -> Result<UnloadSummary>
+    where
+        F: FnMut(usize, usize),
+    {
+        let summary = self.session.unload_all_with_progress(on_progress)?;
         if self.session.loaded_count() == 0 {
             self.extractions.clear();
         }

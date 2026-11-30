@@ -4,7 +4,7 @@ use super::{
     super::{
         commands,
         layout::{self, edit_multiline_text, set_window_visible},
-        state::{AppState, IndexStatus, LoadStatus},
+        state::{AppState, LoadStatus},
         view_model::{ResultFilter, collapse_single_line, display_path},
     },
     MainWindow,
@@ -158,7 +158,7 @@ impl MainWindow {
     }
 
     fn update_progress_bar(&self, state: &AppState) {
-        if let Some((done, total)) = state.index_status.progress_bar_pos() {
+        if let Some((done, total)) = state.progress {
             self.progress_bar.set_range(0, total);
             self.progress_bar.set_position(done);
         } else {
@@ -166,22 +166,7 @@ impl MainWindow {
             self.progress_bar.set_position(0);
         }
 
-        let bar_state = if matches!(state.index_status, IndexStatus::Failed(_))
-            || matches!(state.load_status, LoadStatus::Failed(_))
-        {
-            co::PBST::ERROR
-        } else if matches!(state.load_status, LoadStatus::UnloadFailed(_))
-            || matches!(
-                &state.load_status,
-                LoadStatus::Loaded(view)
-                    if view.missing_alias_count > 0 || view.failed_total_count() > 0
-            )
-        {
-            co::PBST::PAUSED
-        } else {
-            co::PBST::NORMAL
-        };
-        self.progress_bar.set_state(bar_state);
+        self.progress_bar.set_state(co::PBST::NORMAL);
     }
 
     pub(super) fn update_status_bar(&self, state: &AppState) {

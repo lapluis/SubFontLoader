@@ -26,6 +26,7 @@ pub struct AppState {
     pub displayed_rows: Vec<ResultRow>,
     pub last_notice: Option<(RowKind, String)>,
     pub status_hint: Option<String>,
+    pub progress: Option<(u32, u32)>,
 }
 
 impl AppState {
@@ -47,7 +48,22 @@ impl AppState {
             displayed_rows: Vec::new(),
             last_notice: None,
             status_hint: None,
+            progress: None,
         }
+    }
+
+    pub fn set_progress(&mut self, current: usize, total: usize) {
+        self.progress = (total > 0).then(|| {
+            (
+                current.min(u32::MAX as usize) as u32,
+                total.min(u32::MAX as usize) as u32,
+            )
+        });
+    }
+
+    pub fn sync_idle_progress(&mut self) {
+        let loaded = self.loaded_font_count();
+        self.set_progress(loaded, loaded);
     }
 
     pub fn loaded_font_count(&self) -> usize {
@@ -212,23 +228,6 @@ impl IndexStatus {
                 processed_files: progress.processed_files,
                 total_files: progress.total_files,
             }),
-            _ => None,
-        }
-    }
-
-    pub fn progress_bar_pos(&self) -> Option<(u32, u32)> {
-        match self {
-            Self::Building {
-                processed_files,
-                total_files,
-            }
-            | Self::Updating {
-                processed_files,
-                total_files,
-            } if *total_files > 0 => Some((
-                (*processed_files).min(u32::MAX as usize) as u32,
-                (*total_files).min(u32::MAX as usize) as u32,
-            )),
             _ => None,
         }
     }
@@ -440,5 +439,30 @@ mod tests {
             state.filter_button_label(ResultFilter::All, "All"),
             "All (2)"
         );
+    }
+
+    #[test]
+    fn progress_state_tracks_load_override_and_unload_rollback() {
+        let mut state = test_state();
+        assert_eq!(state.progress, None);
+
+        state.set_progress(0, 3);
+        assert_eq!(state.progress, Some((0, 3)));
+        state.set_progress(3, 3);
+        assert_eq!(state.progress, Some((3, 3)));
+
+        // Starting an index update overwrites the bar cleanly.
+        state.set_progress(1, 10);
+        assert_eq!(state.progress, Some((1, 10)));
+
+        // Unload retracts from total back to zero.
+        state.set_progress(2, 3);
+        assert_eq!(state.progress, Some((2, 3)));
+        state.set_progress(0, 3);
+        assert_eq!(state.progress, Some((0, 3)));
+
+        // Idle with no loaded fonts resets to None.
+        state.sync_idle_progress();
+        assert_eq!(state.progress, None);
     }
 }

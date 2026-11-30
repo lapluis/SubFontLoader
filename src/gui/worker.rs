@@ -80,6 +80,25 @@ pub enum GuiEvent {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerProgress {
+    Index(IndexProgress),
+    FontLoad { processed: usize, total: usize },
+    FontUnload { remaining: usize, total: usize },
+}
+
+impl WorkerProgress {
+    pub fn is_boundary(self) -> bool {
+        match self {
+            Self::Index(progress) => {
+                progress.processed_files == 0 || progress.processed_files == progress.total_files
+            }
+            Self::FontLoad { processed, total } => processed == 0 || processed == total,
+            Self::FontUnload { remaining, total } => remaining == total || remaining == 0,
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn run_task(task: GuiTask) -> GuiEvent {
     run_task_with_progress(task, |_| {})
@@ -88,7 +107,7 @@ pub fn run_task(task: GuiTask) -> GuiEvent {
 #[cfg(test)]
 pub fn run_task_with_progress<F>(task: GuiTask, on_progress: F) -> GuiEvent
 where
-    F: FnMut(IndexProgress),
+    F: FnMut(WorkerProgress),
 {
     run_task_with_progress_and_cancel(task, on_progress, Arc::new(AtomicBool::new(false)))
 }
@@ -99,7 +118,7 @@ pub fn run_task_with_progress_and_cancel<F>(
     cancel: Arc<AtomicBool>,
 ) -> GuiEvent
 where
-    F: FnMut(IndexProgress),
+    F: FnMut(WorkerProgress),
 {
     let is_index_task = matches!(
         task,
@@ -116,9 +135,9 @@ where
     }
 }
 
-fn run_task_inner<F>(task: GuiTask, on_progress: F, cancel: &AtomicBool) -> Result<GuiEvent>
+fn run_task_inner<F>(task: GuiTask, mut on_progress: F, cancel: &AtomicBool) -> Result<GuiEvent>
 where
-    F: FnMut(IndexProgress),
+    F: FnMut(WorkerProgress),
 {
     match task {
         GuiTask::InspectIndex { font_root, db_path } => {
@@ -131,7 +150,7 @@ where
             let summary = service::update_or_rebuild_index_with_cancel(
                 &font_root,
                 &db_path,
-                on_progress,
+                |progress| on_progress(WorkerProgress::Index(progress)),
                 cancel,
             )?;
             Ok(GuiEvent::IndexReady { summary })
@@ -145,7 +164,7 @@ where
                 &mut old_session,
                 &font_root,
                 &db_path,
-                on_progress,
+                |progress| on_progress(WorkerProgress::Index(progress)),
                 cancel,
             )?;
             Ok(GuiEvent::FontRootSwitched {
@@ -162,12 +181,13 @@ where
             options,
             mut current_session,
         } => {
-            let outcome = service::resolve_and_load_subtitles_with_options(
+            let outcome = service::resolve_and_load_subtitles_with_progress(
                 &inputs,
                 &font_root,
                 &db_path,
                 options,
                 &mut current_session,
+                |processed, total| on_progress(WorkerProgress::FontLoad { processed, total }),
             )?;
             let mut view = SubtitleLoadView::from_resolve_report(
                 outcome.subtitle_count,
@@ -193,7 +213,11 @@ where
             paths,
             mut current_session,
         } => {
-            let outcome = service::load_direct_font_files(&paths, &mut current_session)?;
+            let outcome = service::load_direct_font_files_with_progress(
+                &paths,
+                &mut current_session,
+                |processed, total| on_progress(WorkerProgress::FontLoad { processed, total }),
+            )?;
             let mut view = SubtitleLoadView::from_direct_font_load(
                 outcome.loaded_groups,
                 outcome.failed_fonts,
@@ -208,7 +232,11 @@ where
             archive_path,
             mut current_session,
         } => {
-            let outcome = service::load_direct_font_archive(&archive_path, &mut current_session)?;
+            let outcome = service::load_direct_font_archive_with_progress(
+                &archive_path,
+                &mut current_session,
+                |processed, total| on_progress(WorkerProgress::FontLoad { processed, total }),
+            )?;
             let mut view = SubtitleLoadView::from_direct_font_load(
                 outcome.loaded_groups,
                 outcome.failed_fonts,
@@ -219,16 +247,20 @@ where
                 session: current_session,
             })
         }
-        GuiTask::UnloadFonts { mut session } => match session.unload_all() {
-            Ok(summary) => Ok(GuiEvent::FontsUnloaded {
-                session,
-                unloaded_count: summary.unloaded.len(),
-            }),
-            Err(error) => Ok(GuiEvent::UnloadFailed {
-                session,
-                error: format!("{error:#}"),
-            }),
-        },
+        GuiTask::UnloadFonts { mut session } => {
+            match session.unload_all_with_progress(|remaining, total| {
+                on_progress(WorkerProgress::FontUnload { remaining, total })
+            }) {
+                Ok(summary) => Ok(GuiEvent::FontsUnloaded {
+                    session,
+                    unloaded_count: summary.unloaded.len(),
+                }),
+                Err(error) => Ok(GuiEvent::UnloadFailed {
+                    session,
+                    error: format!("{error:#}"),
+                }),
+            }
+        }
     }
 }
 

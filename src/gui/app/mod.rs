@@ -24,7 +24,7 @@ use super::{
     },
     state::{AppState, IndexStatus, LoadStatus},
     view_model::{ResultFilter, RowKind, collapse_single_line},
-    worker::{self, GuiEvent, GuiTask},
+    worker::{self, GuiEvent, GuiTask, WorkerProgress},
 };
 
 pub fn run() -> Result<()> {
@@ -337,8 +337,7 @@ impl MainWindow {
                 worker::run_task_with_progress_and_cancel(
                     task,
                     |progress| {
-                        let is_boundary = progress.processed_files == 0
-                            || progress.processed_files == progress.total_files;
+                        let is_boundary = progress.is_boundary();
                         if !is_boundary && last_emit.elapsed() < Duration::from_millis(50) {
                             return;
                         }
@@ -348,12 +347,29 @@ impl MainWindow {
                         let state_for_ui = Arc::clone(&progress_state);
                         progress_dispatcher.run_ui_thread(move || {
                             let mut state = state_for_ui.lock().unwrap();
-                            if state.is_busy
-                                && let Some(next_status) =
-                                    state.index_status.with_progress(progress)
-                            {
-                                state.index_status = next_status;
-                                app_for_ui.update_ui(&mut state);
+                            if state.is_busy {
+                                match progress {
+                                    WorkerProgress::Index(index_progress) => {
+                                        if let Some(next_status) =
+                                            state.index_status.with_progress(index_progress)
+                                        {
+                                            state.index_status = next_status;
+                                            state.set_progress(
+                                                index_progress.processed_files,
+                                                index_progress.total_files,
+                                            );
+                                            app_for_ui.update_ui(&mut state);
+                                        }
+                                    }
+                                    WorkerProgress::FontLoad { processed, total } => {
+                                        state.set_progress(processed, total);
+                                        app_for_ui.update_ui(&mut state);
+                                    }
+                                    WorkerProgress::FontUnload { remaining, total } => {
+                                        state.set_progress(remaining, total);
+                                        app_for_ui.update_ui(&mut state);
+                                    }
+                                }
                             }
                             Ok(())
                         });
@@ -479,10 +495,12 @@ impl MainWindow {
 
                     if remaining == 0 {
                         state.load_status = LoadStatus::Idle;
+                        state.progress = None;
                         let message = format!("Unloaded {unloaded_count} font(s)");
                         state.last_notice = Some((RowKind::Info, message.clone()));
                         let _ = self.set_report_text(&message);
                     } else {
+                        state.set_progress(remaining, remaining + unloaded_count);
                         let message = format!(
                             "{remaining} font(s) could not be unloaded; press Unload Fonts to retry"
                         );
@@ -496,6 +514,7 @@ impl MainWindow {
                 GuiEvent::UnloadFailed { session, error } => {
                     let remaining = session.loaded_count();
                     state.font_session = Some(session);
+                    state.sync_idle_progress();
 
                     let message = if remaining > 0 {
                         format!(
@@ -533,6 +552,10 @@ impl MainWindow {
                         .get_or_insert_with(ManagedFontSession::new);
                     error_dialog = Some(error);
                 }
+            }
+
+            if !matches!(state.load_status, LoadStatus::UnloadFailed(_)) {
+                state.sync_idle_progress();
             }
 
             self.update_ui(&mut state);
