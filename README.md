@@ -28,7 +28,7 @@ SubFontLoader is a Windows-only native GUI application written in Rust for manag
 ## Requirements
 
 - **OS**: Windows only
-- **Toolchain**: Rust 1.88+ with Cargo (`x86_64-pc-windows-msvc`)
+- **Toolchain**: Rust 1.93+ with Cargo (`x86_64-pc-windows-msvc`)
 
 ## Build & run
 
