@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use winsafe::{self as w, co, gui, prelude::*};
 
-use crate::service::{FontIndexInspection, ManagedFontSession};
+use crate::service::{self, DroppedInputKind, FontIndexInspection, ManagedFontSession};
 
 use super::{
     commands,
@@ -390,6 +390,7 @@ impl MainWindow {
     ) -> w::AnyResult<()> {
         *self.active_cancel.lock().unwrap() = None;
         let mut auto_load = None;
+        let mut error_dialog = None;
 
         {
             let mut state = state.lock().unwrap();
@@ -410,6 +411,15 @@ impl MainWindow {
                 GuiEvent::IndexFailed { error } => {
                     state.index_status = IndexStatus::Failed(error.clone());
                     state.last_notice = Some((RowKind::Failed, error));
+                    if let Some(inputs) = startup_inputs
+                        && !inputs.is_empty()
+                        && matches!(
+                            service::classify_dropped_inputs(&inputs),
+                            DroppedInputKind::FontFiles | DroppedInputKind::FontArchive
+                        )
+                    {
+                        auto_load = Some(inputs);
+                    }
                 }
                 GuiEvent::IndexUnavailable { inspection } => {
                     state.index_status = match inspection {
@@ -421,6 +431,15 @@ impl MainWindow {
                         inspection => IndexStatus::from_inspection(inspection),
                     };
                     state.last_notice = None;
+                    if let Some(inputs) = startup_inputs
+                        && !inputs.is_empty()
+                        && matches!(
+                            service::classify_dropped_inputs(&inputs),
+                            DroppedInputKind::FontFiles | DroppedInputKind::FontArchive
+                        )
+                    {
+                        auto_load = Some(inputs);
+                    }
                 }
                 GuiEvent::FontRootSwitched {
                     summary,
@@ -526,11 +545,15 @@ impl MainWindow {
                     state
                         .font_session
                         .get_or_insert_with(ManagedFontSession::new);
-                    dialogs::show_message(self.wnd.hwnd(), &error);
+                    error_dialog = Some(error);
                 }
             }
 
             self.update_ui(&mut state);
+        }
+
+        if let Some(error) = error_dialog {
+            dialogs::show_message(self.wnd.hwnd(), &error);
         }
 
         if let Some(inputs) = auto_load {

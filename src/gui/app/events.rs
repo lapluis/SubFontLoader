@@ -348,72 +348,67 @@ impl MainWindow {
         let task = {
             let mut state = state.lock().unwrap();
             if state.is_busy {
-                dialogs::show_message(self.wnd.hwnd(), "Another operation is already running.");
-                return;
-            }
-
-            if state.has_active_load() {
-                dialogs::show_message(
-                    self.wnd.hwnd(),
-                    "Unload the current fonts before loading another subtitle.",
-                );
-                return;
-            }
-
-            match input_kind {
-                DroppedInputKind::FontFiles => {
-                    state.load_status = LoadStatus::LoadingFonts;
-                    state.status_hint = None;
-                    state.is_busy = true;
-                    self.update_ui(&mut state);
-
-                    GuiTask::LoadDirectFontFiles {
-                        paths: inputs,
-                        current_session: state.font_session.take().unwrap_or_default(),
-                    }
-                }
-                DroppedInputKind::FontArchive => {
-                    state.load_status = LoadStatus::LoadingFonts;
-                    state.status_hint = None;
-                    state.is_busy = true;
-                    self.update_ui(&mut state);
-
-                    GuiTask::LoadDirectFontArchive {
-                        archive_path: inputs.into_iter().next().expect("font archive path"),
-                        current_session: state.font_session.take().unwrap_or_default(),
-                    }
-                }
-                DroppedInputKind::Subtitles => {
-                    if !state.index_status.is_ready() {
-                        let message = state.index_status.load_block_message();
-                        state.load_status = LoadStatus::Failed(message.clone());
-                        state.last_notice = Some((RowKind::Failed, message.clone()));
+                Err("Another operation is already running.".to_owned())
+            } else if state.has_active_load() {
+                Err("Unload the current fonts before loading new files.".to_owned())
+            } else {
+                match input_kind {
+                    DroppedInputKind::FontFiles => {
+                        state.load_status = LoadStatus::LoadingFonts;
+                        state.status_hint = None;
+                        state.is_busy = true;
                         self.update_ui(&mut state);
-                        dialogs::show_message(self.wnd.hwnd(), &message);
-                        return;
+
+                        Ok(GuiTask::LoadDirectFontFiles {
+                            paths: inputs,
+                            current_session: state.font_session.take().unwrap_or_default(),
+                        })
                     }
+                    DroppedInputKind::FontArchive => {
+                        state.load_status = LoadStatus::LoadingFonts;
+                        state.status_hint = None;
+                        state.is_busy = true;
+                        self.update_ui(&mut state);
 
-                    state.load_status = LoadStatus::AnalyzingSubtitles;
-                    state.status_hint = None;
-                    state.is_busy = true;
-                    self.update_ui(&mut state);
+                        Ok(GuiTask::LoadDirectFontArchive {
+                            archive_path: inputs.into_iter().next().expect("font archive path"),
+                            current_session: state.font_session.take().unwrap_or_default(),
+                        })
+                    }
+                    DroppedInputKind::Subtitles => {
+                        if !state.index_status.is_ready() {
+                            let message = state.index_status.load_block_message();
+                            state.load_status = LoadStatus::Failed(message.clone());
+                            state.last_notice = Some((RowKind::Failed, message.clone()));
+                            self.update_ui(&mut state);
+                            Err(message)
+                        } else {
+                            state.load_status = LoadStatus::AnalyzingSubtitles;
+                            state.status_hint = None;
+                            state.is_busy = true;
+                            self.update_ui(&mut state);
 
-                    GuiTask::LoadSubtitleInputs {
-                        inputs,
-                        font_root: state.font_root.clone(),
-                        db_path: state.db_path.clone(),
-                        options: SubtitleResolveOptions {
-                            avoid_system_fonts: state.config.avoid_system_fonts,
-                            check_missing_glyphs: state.config.check_missing_glyphs,
-                            skip_zero_duration_lines: state.config.skip_zero_duration_lines,
-                        },
-                        current_session: state.font_session.take().unwrap_or_default(),
+                            Ok(GuiTask::LoadSubtitleInputs {
+                                inputs,
+                                font_root: state.font_root.clone(),
+                                db_path: state.db_path.clone(),
+                                options: SubtitleResolveOptions {
+                                    avoid_system_fonts: state.config.avoid_system_fonts,
+                                    check_missing_glyphs: state.config.check_missing_glyphs,
+                                    skip_zero_duration_lines: state.config.skip_zero_duration_lines,
+                                },
+                                current_session: state.font_session.take().unwrap_or_default(),
+                            })
+                        }
                     }
                 }
             }
         };
 
-        self.spawn_worker(state, task, None);
+        match task {
+            Ok(task) => self.spawn_worker(state, task, None),
+            Err(message) => dialogs::show_message(self.wnd.hwnd(), &message),
+        }
     }
 
     fn start_unload(&self, state: Arc<Mutex<AppState>>) {
