@@ -49,8 +49,16 @@ jobs:
       bin_name: SubFontLoader
       release_tag: ${{ needs.validate-release.outputs.tag }}
 
+  build-and-upload-checker:
+    needs: validate-release
+    uses: ./.github/workflows/_build.yml
+    with:
+      bin_name: SubFontChecker
+      features: collation
+      release_tag: ${{ needs.validate-release.outputs.tag }}
+
   publish-release:
-    needs: [validate-release, build-and-upload]
+    needs: [validate-release, build-and-upload, build-and-upload-checker]
     runs-on: ubuntu-latest
     permissions:
       contents: write

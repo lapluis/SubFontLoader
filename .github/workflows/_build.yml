@@ -6,6 +6,10 @@ on:
       bin_name:
         required: true
         type: string
+      features:
+        required: false
+        default: ""
+        type: string
       release_tag:
         required: false
         default: ""
@@ -20,7 +24,7 @@ env:
 
 jobs:
   build-matrix:
-    name: build (${{ matrix.target }})
+    name: build (${{ inputs.bin_name }}, ${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -48,7 +52,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --locked --profile production --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CMD=(cargo build --locked --profile production --target "${{ matrix.target }}" --bin "${{ env.BIN_NAME }}")
+          if [ -n "${{ inputs.features }}" ]; then
+            CMD+=(--features "${{ inputs.features }}")
+          fi
+          "${CMD[@]}"
 
       - name: Prepare binary
         id: prepare_binary
