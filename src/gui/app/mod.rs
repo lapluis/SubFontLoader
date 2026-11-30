@@ -81,7 +81,6 @@ pub(super) struct MainWindow {
     pub(super) copy_btn: gui::Button,
     pub(super) progress_bar: gui::ProgressBar,
     pub(super) auto_index_chk: gui::CheckBox,
-    pub(super) auto_load_chk: gui::CheckBox,
     pub(super) avoid_sys_chk: gui::CheckBox,
     pub(super) check_glyphs_chk: gui::CheckBox,
     pub(super) banner_lbl: gui::Label,
@@ -105,11 +104,10 @@ impl MainWindow {
         state: Arc<Mutex<AppState>>,
         startup_inputs: Vec<PathBuf>,
     ) -> w::AnyResult<i32> {
-        let (auto_index, auto_load, avoid_system, check_glyphs) = {
+        let (auto_index, avoid_system, check_glyphs) = {
             let state = state.lock().unwrap();
             (
                 state.config.auto_index_on_startup,
-                state.config.auto_load_startup_subtitles,
                 state.config.avoid_system_fonts,
                 state.config.check_missing_glyphs,
             )
@@ -200,11 +198,10 @@ impl MainWindow {
 
         let _opts_lbl = label(&wnd, commands::LBL_OPTIONS, 16, 87, 82);
         let auto_index_chk = check_box(&wnd, commands::CHK_AUTO_INDEX, 102, 85, 175, auto_index);
-        let auto_load_chk = check_box(&wnd, commands::CHK_AUTO_LOAD_SUBS, 285, 85, 200, auto_load);
         let avoid_sys_chk = check_box(
             &wnd,
             commands::CHK_AVOID_SYSTEM_FONTS,
-            495,
+            285,
             85,
             200,
             avoid_system,
@@ -212,7 +209,7 @@ impl MainWindow {
         let check_glyphs_chk = check_box(
             &wnd,
             commands::CHK_CHECK_MISSING_GLYPHS,
-            705,
+            495,
             85,
             195,
             check_glyphs,
@@ -305,7 +302,6 @@ impl MainWindow {
             copy_btn,
             progress_bar,
             auto_index_chk,
-            auto_load_chk,
             avoid_sys_chk,
             check_glyphs_chk,
             banner_lbl,
@@ -406,7 +402,6 @@ impl MainWindow {
                     state.last_notice = None;
 
                     if let Some(inputs) = startup_inputs
-                        && state.config.auto_load_startup_subtitles
                         && !inputs.is_empty()
                     {
                         auto_load = Some(inputs);

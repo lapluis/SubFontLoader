@@ -16,6 +16,5 @@ pub const BTN_RAW_TEXT_VIEW: &str = "Raw Text View";
 pub const BTN_TABLE_VIEW: &str = "Table View";
 
 pub const CHK_AUTO_INDEX: &str = "Auto-index on startup";
-pub const CHK_AUTO_LOAD_SUBS: &str = "Auto-load startup subtitles";
 pub const CHK_AVOID_SYSTEM_FONTS: &str = "Skip system-installed fonts";
 pub const CHK_CHECK_MISSING_GLYPHS: &str = "Check missing glyphs";

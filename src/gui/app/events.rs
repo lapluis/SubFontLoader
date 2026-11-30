@@ -139,16 +139,6 @@ impl MainWindow {
         });
 
         let app = self.clone();
-        let state_for_auto_load = Arc::clone(&state);
-        self.auto_load_chk.on().bn_clicked(move || {
-            let checked = app.auto_load_chk.is_checked();
-            app.update_config_flag(&state_for_auto_load, |config| {
-                config.auto_load_startup_subtitles = checked;
-            });
-            Ok(())
-        });
-
-        let app = self.clone();
         let state_for_avoid_sys = Arc::clone(&state);
         self.avoid_sys_chk.on().bn_clicked(move || {
             let checked = app.avoid_sys_chk.is_checked();
