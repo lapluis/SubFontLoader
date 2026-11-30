@@ -1,6 +1,8 @@
 # Architecture & Module Structure
 
-This document describes the layered architecture, strict module dependency matrix, and core runtime workflows of **SubFontLoader**.
+The crate provides two native Windows applications. **SubFontLoader** resolves and temporarily registers fonts for playback. **SubFontChecker** checks whether the font files supplied with a set of subtitles cover their font requirements.
+
+`cargo run` starts SubFontLoader. Use `cargo run --features collation --bin SubFontChecker` to start the checker. The `collation` feature enables the checker binary and its GUI module. The library exposes the collation service in default builds as well.
 
 ## Layered Dependency Graph
 
@@ -10,10 +12,13 @@ The crate is structured into orthogonal foundation/domain modules coordinated by
 flowchart TD
     subgraph Presentation["Presentation Layer"]
         BIN_GUI["main.rs (SubFontLoader.exe)"]
+        BIN_CHECK["bin/sub_font_checker.rs (SubFontChecker.exe)"]
+        CHECK_GUI["gui::collation"]
         GUI["gui\napp · layout · dialogs · state · view_model · worker · config · commands"]
     end
 
     subgraph Application["Application Service Layer"]
+        CHECK_SVC["service::collate_subtitles_and_fonts_with_progress"]
         SVC["service\nManagedFontSession · startup/update/switch index · subtitle resolve & load · diagnostics · direct font/archive load"]
     end
 
@@ -32,6 +37,12 @@ flowchart TD
 
     BIN_GUI --> GUI
     GUI --> SVC
+    BIN_CHECK --> CHECK_GUI
+    CHECK_GUI --> CHECK_SVC
+    CHECK_SVC --> SCAN
+    CHECK_SVC --> SUB
+    CHECK_SVC --> FONT
+    CHECK_SVC --> MODEL
 
     SVC --> IDX
     SVC --> FONT
@@ -64,7 +75,7 @@ The following internal dependency boundaries are enforced by automated tests in 
 | `service` | `model`, `archive`, `scanner`, `font`, `subtitle`, `index`, `font_loader` |
 | `gui` | `service` |
 
-## GUI Drag-and-Drop Loading Flow
+## SubFontLoader Drag-and-Drop Loading Flow
 
 When files are dropped onto `SubFontLoader.exe` (or selected via the Load buttons), `gui` delegates classification and execution strictly through `service`:
 
@@ -81,12 +92,21 @@ flowchart LR
     SUB_FLOW --> SESSION
 ```
 
+## SubFontChecker Font Usage Check
+
+The checker resolves each subtitle font request against the files supplied for that check. A missing font in the report means the supplied files did not satisfy the requested name. The check runs independently of the loader's persistent `redb` index, the system font library, and Windows GDI registration.
+
+1. **Collect inputs.** Startup arguments, drag-and-drop, and the file and folder pickers feed the same GUI worker. It calls `service::collate_subtitles_and_fonts_with_progress`. The scanner collects ASS/SSA subtitles and TTF/OTF/TTC/OTC fonts recursively from directories and from explicitly supplied ZIP, 7z, or RAR archives. A single archive may contain both subtitles and fonts. Temporary extractions stay alive for the duration of the check.
+2. **Resolve requested faces.** The subtitle analyzer collects font names, weight and italic requests, and characters used in dialogue. `InMemoryFontCollection` parses the supplied font files and matches their faces using the shared style-selection rules. The service records duplicate matches and style fallbacks and can check glyph coverage on the selected faces. Glyph checking and skipping zero-duration lines are both enabled by default.
+3. **Report the results.** `CollationOutcome` groups selected faces by font file, so a collection file counts as used when any of its faces is selected. The report lists unused supplied files separately from font names declared but unused in subtitle styles. It also carries missing names, file failures, and diagnostic warnings. The GUI worker converts the outcome into a `CollationView` for the filterable table and text report.
+
 ## Directory Layout
 
 ```text
 src/
 ├── lib.rs                  # Public crate facade and architecture boundary tests
 ├── main.rs                 # Native Windows GUI launcher (`SubFontLoader.exe`)
+├── bin/sub_font_checker.rs  # SubFontChecker launcher (requires the collation feature)
 ├── model.rs                # Shared value types (WeightRequest, FontSpecRequest) and normalize_font_name
 ├── archive.rs              # Safe ZIP/7z/RAR extraction with path-traversal checks and size budgets
 ├── scanner/
@@ -118,9 +138,15 @@ src/
 ├── service/
 │   ├── mod.rs              # Application service facade, index/subtitle/direct-font workflows, and read-only type re-exports
 │   ├── session.rs          # ManagedFontSession combining FontSession and Vec<ArchiveExtraction> with safe drop ordering
+│   ├── collation.rs        # In-memory font matching and per-file usage reports for supplied inputs
 │   └── diagnostics.rs      # Subtitle diagnostic aggregation and on-demand glyph coverage checks
 └── gui/                    # Native Windows GUI (depends strictly on `crate::service`)
-    ├── mod.rs              # GUI entrypoint exports (run, show_startup_error)
+    ├── mod.rs              # Loader entry points and feature-gated checker GUI
+    ├── collation/
+    │   ├── mod.rs          # Checker window, input handlers, and background task orchestration
+    │   ├── state.rs        # Check status, options, progress, and active filter
+    │   ├── view_model.rs   # Filtered result rows and text report
+    │   └── worker.rs       # Adapts service progress, outcomes, and errors for the window
     ├── app/
     │   ├── mod.rs          # MainWindow setup, worker orchestration, and event application
     │   ├── events.rs       # Control event wiring and user action handlers
@@ -147,6 +173,8 @@ src/
 | **Infrastructure** | `font_loader` | Pure Win32 GDI registration (`AddFontResourceW`/`RemoveFontResourceW`), `WM_FONTCHANGE` broadcast, and `FontSession` reverse-order unload/retry tracking. |
 | **Application** | `service` | Application orchestration and GUI facade: `ManagedFontSession`, startup index inspection/update, index rebuild & root switching (`switch_font_root_with_cancel`), subtitle resolution & joint diagnostics, and direct font/archive loading. |
 | **Presentation** | `main.rs` / `gui` | Native WinSafe GUI and executable launcher (`SubFontLoader.exe`), strictly interacting only with `service`. |
+| **Application** | `service::collation` | Matches subtitle requests against a per-check font collection and aggregates file usage and diagnostics. |
+| **Presentation** | `bin/sub_font_checker.rs` / `gui::collation` | Runs the checker window and its worker, sharing dialogs, layout helpers, and result row types with the loader. |
 
 ## Key Design Decisions
 
