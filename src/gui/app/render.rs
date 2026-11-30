@@ -5,7 +5,7 @@ use super::{
         commands,
         layout::{self, edit_multiline_text, set_window_visible},
         state::{AppState, IndexStatus, LoadStatus},
-        view_model::{ResultFilter, collapse_single_line},
+        view_model::{ResultFilter, collapse_single_line, display_path},
     },
     MainWindow,
 };
@@ -39,9 +39,9 @@ impl MainWindow {
     pub(super) fn update_ui(&self, state: &mut AppState) {
         let _ = self.wnd.hwnd().SetWindowText(&state.window_title());
 
-        let font_root_text = state.font_root.to_string_lossy();
+        let font_root_text = display_path(&state.font_root);
         if self.font_root_edit.hwnd().GetWindowText().ok().as_deref()
-            != Some(font_root_text.as_ref())
+            != Some(font_root_text.as_str())
         {
             let _ = self.font_root_edit.set_text(&font_root_text);
         }

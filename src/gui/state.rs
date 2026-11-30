@@ -5,7 +5,10 @@ use crate::service::{FontIndexInspection, IndexProgress, ManagedFontSession, Sca
 use super::{
     commands,
     config::GuiConfig,
-    view_model::{self, ResultFilter, ResultRow, RowKind, SubtitleLoadView, collapse_single_line},
+    view_model::{
+        self, ResultFilter, ResultRow, RowKind, SubtitleLoadView, collapse_single_line,
+        display_path,
+    },
 };
 
 #[derive(Debug)]
@@ -268,8 +271,8 @@ impl IndexStatus {
                 configured_root,
             } => format!(
                 "Build the index for {} before loading subtitles. Current index is bound to {}.",
-                configured_root.display(),
-                indexed_root.display()
+                display_path(configured_root),
+                display_path(indexed_root)
             ),
             Self::OutdatedSchema { schema_version } => format!(
                 "Rebuild the outdated font index before loading subtitles. Current schema version: {schema_version}."
@@ -303,8 +306,8 @@ impl IndexStatus {
                 configured_root,
             } => format!(
                 "Index status: bound to {}; build the index for {} before loading subtitles",
-                indexed_root.display(),
-                configured_root.display()
+                display_path(indexed_root),
+                display_path(configured_root)
             ),
             Self::Building {
                 processed_files,

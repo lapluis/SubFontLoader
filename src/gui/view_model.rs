@@ -329,7 +329,7 @@ impl SubtitleLoadView {
                     status: "Load Failed".to_owned(),
                     item: font_file_label(&failure.font_path),
                     detail: collapse_single_line(&failure.error),
-                    location: failure.font_path.display().to_string(),
+                    location: display_path(&failure.font_path),
                 });
             }
 
@@ -387,7 +387,7 @@ impl SubtitleLoadView {
                     status: "Loaded".to_owned(),
                     item: group.aliases.join(", "),
                     detail: font_file_label(&group.font_path),
-                    location: group.font_path.display().to_string(),
+                    location: display_path(&group.font_path),
                 });
             }
         }
@@ -447,7 +447,7 @@ pub fn overview_rows(
         status: "Library".to_owned(),
         item: "Font Directory".to_owned(),
         detail: collapse_single_line(index_summary),
-        location: font_root.display().to_string(),
+        location: display_path(font_root),
     });
     rows.push(ResultRow {
         kind: RowKind::Info,
@@ -465,6 +465,17 @@ pub fn overview_rows(
     });
 
     rows
+}
+
+pub(super) fn display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
 }
 
 pub(super) fn collapse_single_line(text: &str) -> String {
@@ -712,6 +723,22 @@ mod tests {
         assert_eq!(rows[0].detail, "Unloaded 3 font(s)");
         assert_eq!(rows[1].status, "Library");
         assert_eq!(rows[1].location, "D:\\Fonts");
+    }
+
+    #[test]
+    fn display_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            super::display_path(Path::new(r"\\?\E:\Cache\FontLibTest")),
+            r"E:\Cache\FontLibTest"
+        );
+        assert_eq!(
+            super::display_path(Path::new(r"\\?\UNC\172.16.5.5\gamma\Temp\FontLibTest")),
+            r"\\172.16.5.5\gamma\Temp\FontLibTest"
+        );
+        assert_eq!(
+            super::display_path(Path::new(r"E:\Cache\FontLibTest")),
+            r"E:\Cache\FontLibTest"
+        );
     }
 
     fn font_match(path: &Path, matched_name: &str, _name_kind: &str) -> FontMatch {
