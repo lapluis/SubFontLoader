@@ -3,7 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::service::{CheckWarning, FailedFont, LoadSummary, ResolveReport};
+use crate::service::{
+    CheckWarning, CheckWarningKind, FailedFont, LoadSummary, ResolveReport, normalize_font_name,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResultFilter {
@@ -60,6 +62,7 @@ pub struct LocalFontGroup {
     pub font_path: PathBuf,
     pub loaded: bool,
     pub aliases: Vec<String>,
+    pub requested_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,9 +92,11 @@ impl SubtitleLoadView {
                         loaded: loaded_paths.contains(&font_path),
                         font_path: font_path.clone(),
                         aliases: Vec::new(),
+                        requested_names: Vec::new(),
                     });
 
                 push_unique_alias(&mut group.aliases, font_match.matched_name);
+                push_unique_alias(&mut group.requested_names, font_match.requested_name);
             }
         }
 
@@ -141,6 +146,7 @@ impl SubtitleLoadView {
                 font_path,
                 loaded: true,
                 aliases,
+                requested_names: Vec::new(),
             })
             .collect::<Vec<_>>();
         let failed_local_fonts = failed_fonts
@@ -321,6 +327,7 @@ impl SubtitleLoadView {
 
     pub fn rows(&self, filter: ResultFilter) -> Vec<ResultRow> {
         let mut rows = Vec::new();
+        let grouped = (filter == ResultFilter::All).then(|| self.group_warnings_by_parent());
 
         if matches!(filter, ResultFilter::All | ResultFilter::Failed) {
             for failure in &self.failed_local_fonts {
@@ -357,7 +364,7 @@ impl SubtitleLoadView {
         }
 
         if matches!(filter, ResultFilter::All | ResultFilter::Missing) {
-            for alias in &self.missing_aliases {
+            for (idx, alias) in self.missing_aliases.iter().enumerate() {
                 rows.push(ResultRow {
                     kind: RowKind::Missing,
                     status: "Missing".to_owned(),
@@ -365,23 +372,26 @@ impl SubtitleLoadView {
                     detail: "Not found in indexed font library".to_owned(),
                     location: "—".to_owned(),
                 });
+                if let Some(groups) = &grouped {
+                    for warn in &groups.missing[idx] {
+                        rows.push(child_warning_row(warn));
+                    }
+                }
             }
         }
 
-        if matches!(filter, ResultFilter::All | ResultFilter::Warnings) {
+        if filter == ResultFilter::Warnings {
             for warn in &self.check_warnings {
-                rows.push(ResultRow {
-                    kind: RowKind::Warning,
-                    status: warn.status.clone(),
-                    item: warn.item.clone(),
-                    detail: collapse_single_line(&warn.detail),
-                    location: warn.location.clone(),
-                });
+                rows.push(standalone_warning_row(warn));
+            }
+        } else if let Some(groups) = &grouped {
+            for warn in &groups.standalone {
+                rows.push(standalone_warning_row(warn));
             }
         }
 
         if matches!(filter, ResultFilter::All | ResultFilter::Loaded) {
-            for group in &self.local_groups {
+            for (idx, group) in self.local_groups.iter().enumerate() {
                 rows.push(ResultRow {
                     kind: RowKind::Loaded,
                     status: "Loaded".to_owned(),
@@ -389,11 +399,16 @@ impl SubtitleLoadView {
                     detail: font_file_label(&group.font_path),
                     location: display_path(&group.font_path),
                 });
+                if let Some(groups) = &grouped {
+                    for warn in &groups.loaded[idx] {
+                        rows.push(child_warning_row(warn));
+                    }
+                }
             }
         }
 
         if matches!(filter, ResultFilter::All | ResultFilter::SystemSkipped) {
-            for alias in &self.system_aliases {
+            for (idx, alias) in self.system_aliases.iter().enumerate() {
                 rows.push(ResultRow {
                     kind: RowKind::SystemSkipped,
                     status: "System".to_owned(),
@@ -401,6 +416,11 @@ impl SubtitleLoadView {
                     detail: "Already installed in Windows".to_owned(),
                     location: "Windows Fonts".to_owned(),
                 });
+                if let Some(groups) = &grouped {
+                    for warn in &groups.system[idx] {
+                        rows.push(child_warning_row(warn));
+                    }
+                }
             }
         }
 
@@ -417,6 +437,105 @@ impl SubtitleLoadView {
         }
 
         rows
+    }
+
+    fn group_warnings_by_parent(&self) -> GroupedWarnings<'_> {
+        let mut grouped = GroupedWarnings {
+            loaded: vec![Vec::new(); self.local_groups.len()],
+            system: vec![Vec::new(); self.system_aliases.len()],
+            missing: vec![Vec::new(); self.missing_aliases.len()],
+            standalone: Vec::new(),
+        };
+
+        let loaded_keys: Vec<BTreeSet<String>> = self
+            .local_groups
+            .iter()
+            .map(|group| {
+                group
+                    .aliases
+                    .iter()
+                    .chain(group.requested_names.iter())
+                    .map(|name| normalize_font_name(name))
+                    .filter(|name| !name.is_empty())
+                    .collect()
+            })
+            .collect();
+        let system_keys: Vec<String> = self
+            .system_aliases
+            .iter()
+            .map(|name| normalize_font_name(name))
+            .collect();
+        let missing_keys: Vec<String> = self
+            .missing_aliases
+            .iter()
+            .map(|name| normalize_font_name(name))
+            .collect();
+
+        for warn in &self.check_warnings {
+            if !is_font_scoped_warning(warn.kind) {
+                grouped.standalone.push(warn);
+                continue;
+            }
+
+            let item_norm = normalize_font_name(&warn.item);
+            if !item_norm.is_empty()
+                && let Some(idx) = loaded_keys
+                    .iter()
+                    .position(|keys| keys.contains(&item_norm))
+            {
+                grouped.loaded[idx].push(warn);
+            } else if !item_norm.is_empty()
+                && let Some(idx) = system_keys.iter().position(|key| key == &item_norm)
+            {
+                grouped.system[idx].push(warn);
+            } else if !item_norm.is_empty()
+                && let Some(idx) = missing_keys.iter().position(|key| key == &item_norm)
+            {
+                grouped.missing[idx].push(warn);
+            } else {
+                grouped.standalone.push(warn);
+            }
+        }
+
+        grouped
+    }
+}
+
+struct GroupedWarnings<'a> {
+    loaded: Vec<Vec<&'a CheckWarning>>,
+    system: Vec<Vec<&'a CheckWarning>>,
+    missing: Vec<Vec<&'a CheckWarning>>,
+    standalone: Vec<&'a CheckWarning>,
+}
+
+fn is_font_scoped_warning(kind: CheckWarningKind) -> bool {
+    matches!(
+        kind,
+        CheckWarningKind::MissingGlyphs
+            | CheckWarningKind::NoCharacterInfo
+            | CheckWarningKind::DuplicateFont
+            | CheckWarningKind::FontSuffix
+            | CheckWarningKind::FontCompatibility
+    )
+}
+
+fn standalone_warning_row(warn: &CheckWarning) -> ResultRow {
+    ResultRow {
+        kind: RowKind::Warning,
+        status: warn.status.clone(),
+        item: warn.item.clone(),
+        detail: collapse_single_line(&warn.detail),
+        location: warn.location.clone(),
+    }
+}
+
+fn child_warning_row(warn: &CheckWarning) -> ResultRow {
+    ResultRow {
+        kind: RowKind::Warning,
+        status: format!("  └ {}", warn.status),
+        item: String::new(),
+        detail: collapse_single_line(&warn.detail),
+        location: warn.location.clone(),
     }
 }
 
@@ -687,27 +806,45 @@ mod tests {
             detail: "Lack of 1 character(s): 「♪」".to_owned(),
             location: "Fonts/Alpha.ttf".to_owned(),
         });
+        view.check_warnings.push(CheckWarning {
+            kind: CheckWarningKind::UndefinedStyle,
+            status: "Undefined Style".to_owned(),
+            item: "GhostStyle".to_owned(),
+            detail: "Style not declared".to_owned(),
+            location: "ep01.ass (#10)".to_owned(),
+        });
 
         let all_rows = view.rows(super::ResultFilter::All);
-        assert_eq!(all_rows.len(), 7);
+        assert_eq!(all_rows.len(), 8);
         assert_eq!(all_rows[0].status, "Load Failed");
         assert_eq!(all_rows[0].detail, "line 1 line 2");
         assert_eq!(all_rows[1].status, "Subtitle Error");
         assert_eq!(all_rows[1].item, "bad.ass");
         assert_eq!(all_rows[2].status, "Missing");
-        assert_eq!(all_rows[3].status, "Missing Chars");
+        assert_eq!(all_rows[3].status, "Undefined Style");
+        assert_eq!(all_rows[3].item, "GhostStyle");
         assert_eq!(all_rows[4].status, "Loaded");
-        assert_eq!(all_rows[5].status, "System");
-        assert_eq!(all_rows[6].status, "Unused");
+        assert_eq!(all_rows[4].item, "Alpha Family");
+        assert_eq!(all_rows[5].status, "  └ Missing Chars");
+        assert_eq!(all_rows[5].item, "");
+        assert_eq!(all_rows[6].status, "System");
+        assert_eq!(all_rows[7].status, "Unused");
 
-        assert_eq!(view.count_for_filter(super::ResultFilter::All), 7);
+        assert_eq!(view.count_for_filter(super::ResultFilter::All), 8);
         assert_eq!(view.count_for_filter(super::ResultFilter::Failed), 2);
         assert_eq!(view.count_for_filter(super::ResultFilter::Missing), 1);
-        assert_eq!(view.count_for_filter(super::ResultFilter::Warnings), 1);
+        assert_eq!(view.count_for_filter(super::ResultFilter::Warnings), 2);
         assert_eq!(view.count_for_filter(super::ResultFilter::Loaded), 1);
         assert_eq!(view.count_for_filter(super::ResultFilter::SystemSkipped), 1);
         assert_eq!(view.count_for_filter(super::ResultFilter::Unused), 1);
-        assert_eq!(view.rows(super::ResultFilter::Warnings).len(), 1);
+
+        // Warnings filter tab keeps full Font / Item names flat.
+        let warning_rows = view.rows(super::ResultFilter::Warnings);
+        assert_eq!(warning_rows.len(), 2);
+        assert_eq!(warning_rows[0].status, "Missing Chars");
+        assert_eq!(warning_rows[0].item, "Alpha Family");
+        assert_eq!(warning_rows[1].status, "Undefined Style");
+        assert_eq!(warning_rows[1].item, "GhostStyle");
     }
 
     #[test]

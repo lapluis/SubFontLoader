@@ -190,6 +190,7 @@ impl MainWindow {
                     .displayed_rows
                     .get(params.iItem as usize)
                     .map(|row| row.item.clone())
+                    .filter(|item| !item.is_empty())
             };
             if let Some(item_text) = item_text {
                 match dialogs::copy_to_clipboard(app.wnd.hwnd(), &item_text) {

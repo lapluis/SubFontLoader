@@ -16,7 +16,7 @@ use crate::{
     index::{
         FontIndex, cached_system_font_library_with, canonicalize_font_root, inspect_existing_index,
     },
-    model::{FontSpecRequest, normalize_font_name},
+    model::FontSpecRequest,
     scanner,
     subtitle::{self, SubtitleAnalyzeOptions, SubtitleFileError},
 };
@@ -29,6 +29,7 @@ pub use crate::{
         FontIndexInspection, FontMatch, IndexProgress, ResolveReport, ResolvedFont, ScanSummary,
         is_index_cancelled,
     },
+    model::normalize_font_name,
     scanner::DroppedInputKind,
 };
 pub use session::ManagedFontSession;
