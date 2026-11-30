@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use winsafe::{self as w, co, gui, prelude::*};
 
-use crate::service::{self, DroppedInputKind, FontIndexInspection, ManagedFontSession};
+use crate::service::{self, DroppedInputKind, ManagedFontSession};
 
 use super::{
     commands,
@@ -80,7 +80,6 @@ pub(super) struct MainWindow {
     pub(super) load_dir_btn: gui::Button,
     pub(super) copy_btn: gui::Button,
     pub(super) progress_bar: gui::ProgressBar,
-    pub(super) auto_index_chk: gui::CheckBox,
     pub(super) avoid_sys_chk: gui::CheckBox,
     pub(super) check_glyphs_chk: gui::CheckBox,
     pub(super) filter_all_btn: gui::Button,
@@ -103,10 +102,9 @@ impl MainWindow {
         state: Arc<Mutex<AppState>>,
         startup_inputs: Vec<PathBuf>,
     ) -> w::AnyResult<i32> {
-        let (auto_index, avoid_system, check_glyphs) = {
+        let (avoid_system, check_glyphs) = {
             let state = state.lock().unwrap();
             (
-                state.config.auto_index_on_startup,
                 state.config.avoid_system_fonts,
                 state.config.check_missing_glyphs,
             )
@@ -196,11 +194,10 @@ impl MainWindow {
         );
 
         let _opts_lbl = label(&wnd, commands::LBL_OPTIONS, 16, 87, 82);
-        let auto_index_chk = check_box(&wnd, commands::CHK_AUTO_INDEX, 102, 85, 175, auto_index);
         let avoid_sys_chk = check_box(
             &wnd,
             commands::CHK_AVOID_SYSTEM_FONTS,
-            285,
+            102,
             85,
             200,
             avoid_system,
@@ -208,7 +205,7 @@ impl MainWindow {
         let check_glyphs_chk = check_box(
             &wnd,
             commands::CHK_CHECK_MISSING_GLYPHS,
-            495,
+            312,
             85,
             195,
             check_glyphs,
@@ -288,7 +285,6 @@ impl MainWindow {
             load_dir_btn,
             copy_btn,
             progress_bar,
-            auto_index_chk,
             avoid_sys_chk,
             check_glyphs_chk,
             filter_all_btn,
@@ -408,14 +404,7 @@ impl MainWindow {
                     }
                 }
                 GuiEvent::IndexUnavailable { inspection } => {
-                    state.index_status = match inspection {
-                        FontIndexInspection::MissingMetadata
-                            if !state.config.auto_index_on_startup && !state.db_path.exists() =>
-                        {
-                            IndexStatus::DisabledByConfig
-                        }
-                        inspection => IndexStatus::from_inspection(inspection),
-                    };
+                    state.index_status = IndexStatus::from_inspection(inspection);
                     state.last_notice = None;
                     if let Some(inputs) = startup_inputs
                         && !inputs.is_empty()
@@ -547,14 +536,6 @@ impl MainWindow {
         }
 
         Ok(())
-    }
-}
-
-pub(super) fn make_startup_index_task(state: &Arc<Mutex<AppState>>) -> GuiTask {
-    let state = state.lock().unwrap();
-    GuiTask::EnsureIndexOnStartup {
-        font_root: state.font_root.clone(),
-        db_path: state.db_path.clone(),
     }
 }
 

@@ -112,41 +112,6 @@ pub fn inspect_index_status(font_root: &Path, db_path: &Path) -> Result<FontInde
     inspect_existing_index(db_path, font_root)
 }
 
-pub fn ensure_index_on_startup<F>(
-    font_root: &Path,
-    db_path: &Path,
-    on_progress: F,
-) -> Result<FontIndexInspection>
-where
-    F: FnMut(IndexProgress),
-{
-    ensure_index_on_startup_with_cancel(font_root, db_path, on_progress, &AtomicBool::new(false))
-}
-
-pub fn ensure_index_on_startup_with_cancel<F>(
-    font_root: &Path,
-    db_path: &Path,
-    on_progress: F,
-    cancel: &AtomicBool,
-) -> Result<FontIndexInspection>
-where
-    F: FnMut(IndexProgress),
-{
-    let font_root = canonicalize_font_root(font_root)?;
-
-    if let FontIndexInspection::OutdatedSchema { schema_version } =
-        inspect_index_status(&font_root, db_path)?
-    {
-        return Ok(FontIndexInspection::OutdatedSchema { schema_version });
-    }
-
-    let (font_paths, scan_warnings) = scanner::discover_fonts_lossy(&font_root, true);
-    let mut index = FontIndex::open(db_path)?;
-    index
-        .update_bound_root_with_cancel(&font_root, &font_paths, &scan_warnings, on_progress, cancel)
-        .map(FontIndexInspection::Ready)
-}
-
 pub fn update_or_rebuild_index<F>(
     font_root: &Path,
     db_path: &Path,

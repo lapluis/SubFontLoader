@@ -14,10 +14,6 @@ use super::view_model::SubtitleLoadView;
 
 #[derive(Debug)]
 pub enum GuiTask {
-    EnsureIndexOnStartup {
-        font_root: PathBuf,
-        db_path: PathBuf,
-    },
     InspectIndex {
         font_root: PathBuf,
         db_path: PathBuf,
@@ -107,10 +103,7 @@ where
 {
     let is_index_task = matches!(
         task,
-        GuiTask::EnsureIndexOnStartup { .. }
-            | GuiTask::InspectIndex { .. }
-            | GuiTask::UpdateIndex { .. }
-            | GuiTask::SwitchFontRoot { .. }
+        GuiTask::InspectIndex { .. } | GuiTask::UpdateIndex { .. } | GuiTask::SwitchFontRoot { .. }
     );
 
     match run_task_inner(task, on_progress, &cancel) {
@@ -128,17 +121,6 @@ where
     F: FnMut(IndexProgress),
 {
     match task {
-        GuiTask::EnsureIndexOnStartup { font_root, db_path } => {
-            match service::ensure_index_on_startup_with_cancel(
-                &font_root,
-                &db_path,
-                on_progress,
-                cancel,
-            )? {
-                FontIndexInspection::Ready(summary) => Ok(GuiEvent::IndexReady { summary }),
-                inspection => Ok(GuiEvent::IndexUnavailable { inspection }),
-            }
-        }
         GuiTask::InspectIndex { font_root, db_path } => {
             match service::inspect_index_status(&font_root, &db_path)? {
                 FontIndexInspection::Ready(summary) => Ok(GuiEvent::IndexReady { summary }),
@@ -286,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_with_matching_index_indexes_new_fonts() -> Result<()> {
+    fn update_index_with_matching_root_indexes_new_fonts() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let font_root = temp_dir.path().join("fonts");
         let db_path = temp_dir.path().join("font_index.redb");
@@ -300,10 +282,7 @@ mod tests {
         let added_font = font_root.join("added.ttf");
         fs::copy(source_font, &added_font)?;
 
-        let inspection = service::ensure_index_on_startup(&font_root, &db_path, |_| {})?;
-        let FontIndexInspection::Ready(summary) = inspection else {
-            anyhow::bail!("expected a ready inspection, got {inspection:?}");
-        };
+        let summary = service::update_or_rebuild_index(&font_root, &db_path, |_| {})?;
 
         assert_eq!(summary.scanned_files, 1);
         assert_eq!(summary.indexed_files, 1);

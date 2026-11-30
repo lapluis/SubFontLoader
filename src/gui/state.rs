@@ -162,7 +162,6 @@ impl AppState {
 pub enum IndexStatus {
     Unknown,
     Inspecting,
-    DisabledByConfig,
     Missing,
     OutdatedSchema {
         schema_version: u32,
@@ -277,7 +276,6 @@ impl IndexStatus {
             Self::OutdatedSchema { schema_version } => format!(
                 "Rebuild the outdated font index before loading subtitles. Current schema version: {schema_version}."
             ),
-            Self::DisabledByConfig => "Build the font index before loading subtitles.".to_owned(),
             Self::Missing => "Build the font index before loading subtitles.".to_owned(),
             Self::Failed(error) => {
                 format!("Fix the font index error before loading subtitles: {error}")
@@ -290,10 +288,6 @@ impl IndexStatus {
         match self {
             Self::Unknown => "Index status: unknown".to_owned(),
             Self::Inspecting => "Index status: checking".to_owned(),
-            Self::DisabledByConfig => {
-                "Index status: startup indexing disabled; build the index before loading subtitles"
-                    .to_owned()
-            }
             Self::Missing => {
                 "Index status: missing or invalid; build the index before loading subtitles"
                     .to_owned()

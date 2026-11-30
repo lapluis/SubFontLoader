@@ -146,13 +146,10 @@ impl MainWindow {
             btn.hwnd().EnableWindow(idle && has_loaded_view);
         }
 
-        self.auto_index_chk
-            .set_check(state.config.auto_index_on_startup);
         self.avoid_sys_chk
             .set_check(state.config.avoid_system_fonts);
         self.check_glyphs_chk
             .set_check(state.config.check_missing_glyphs);
-        self.auto_index_chk.hwnd().EnableWindow(idle);
         self.avoid_sys_chk.hwnd().EnableWindow(idle);
         self.check_glyphs_chk.hwnd().EnableWindow(idle);
     }

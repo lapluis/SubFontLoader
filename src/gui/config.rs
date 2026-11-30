@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct GuiConfig {
     pub font_root: String,
-    pub auto_index_on_startup: bool,
     pub avoid_system_fonts: bool,
     pub check_missing_glyphs: bool,
     pub skip_zero_duration_lines: bool,
@@ -20,7 +19,6 @@ impl Default for GuiConfig {
     fn default() -> Self {
         Self {
             font_root: String::new(),
-            auto_index_on_startup: false,
             avoid_system_fonts: true,
             check_missing_glyphs: true,
             skip_zero_duration_lines: true,

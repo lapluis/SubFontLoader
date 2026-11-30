@@ -16,7 +16,7 @@ use super::{
         view_model::{ResultFilter, RowKind},
         worker::GuiTask,
     },
-    MainWindow, make_inspect_task, make_startup_index_task, make_update_task,
+    MainWindow, make_inspect_task, make_update_task,
 };
 
 impl MainWindow {
@@ -127,16 +127,6 @@ impl MainWindow {
             ResultFilter::SystemSkipped,
         );
         self.bind_filter_button(&self.filter_unused_btn, &state, ResultFilter::Unused);
-
-        let app = self.clone();
-        let state_for_auto_index = Arc::clone(&state);
-        self.auto_index_chk.on().bn_clicked(move || {
-            let checked = app.auto_index_chk.is_checked();
-            app.update_config_flag(&state_for_auto_index, |config| {
-                config.auto_index_on_startup = checked;
-            });
-            Ok(())
-        });
 
         let app = self.clone();
         let state_for_avoid_sys = Arc::clone(&state);
@@ -259,28 +249,17 @@ impl MainWindow {
         self.fit_workspace_above_status_bar()?;
         self.set_report_text("")?;
 
-        let auto_index = {
+        {
             let mut state = state.lock().unwrap();
-            let auto_index = state.config.auto_index_on_startup;
             self.update_ui(&mut state);
-            auto_index
-        };
-
-        if auto_index {
-            self.start_index_task(
-                Arc::clone(&state),
-                IndexStatus::building(),
-                make_startup_index_task(&state),
-                Some(startup_inputs),
-            );
-        } else {
-            self.start_index_task(
-                Arc::clone(&state),
-                IndexStatus::Inspecting,
-                make_inspect_task(&state),
-                Some(startup_inputs),
-            );
         }
+
+        self.start_index_task(
+            Arc::clone(&state),
+            IndexStatus::Inspecting,
+            make_inspect_task(&state),
+            Some(startup_inputs),
+        );
 
         Ok(())
     }
