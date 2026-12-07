@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use encoding_rs::{BIG5, GB18030, UTF_16BE};
+use encoding_rs::{BIG5, EUC_KR, Encoding, GB18030, SHIFT_JIS, UTF_16BE};
 use ttf_parser::{Face, PlatformId, Tag, name::Name, name_id};
 
 const ALIAS_NAME_IDS: &[u16] = &[
@@ -31,6 +31,10 @@ pub fn is_family_name_id(name_id: u16) -> bool {
         name_id,
         name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY | name_id::WWS_FAMILY
     )
+}
+
+pub fn is_gdi_family_name_id(name_id: u16) -> bool {
+    name_id == name_id::FAMILY
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +63,7 @@ pub struct FontFaceAnalysis {
     pub full_name: Option<String>,
     pub postscript_name: Option<String>,
     pub weight_class: Option<u16>,
+    pub width_class: u16,
     pub is_bold: bool,
     pub is_italic: bool,
     pub num_glyphs: u16,
@@ -110,11 +115,21 @@ pub fn format_font_revision(revision: u32) -> String {
 }
 
 fn decode_name_record(name: &Name<'_>) -> Option<String> {
-    if name.platform_id == PlatformId::Windows
-        && let Some(value) = decode_utf16be_name(name.name)
-        && is_usable_name(&value)
-    {
-        return Some(fix_cjk_mojibake(name, value));
+    if name.platform_id == PlatformId::Windows {
+        let decoded = match name.encoding_id {
+            0 | 1 | 10 => decode_utf16be_name(name.name),
+            2 => decode_legacy_windows_name(name.name, SHIFT_JIS),
+            3 => decode_legacy_windows_name(name.name, GB18030),
+            4 => decode_legacy_windows_name(name.name, BIG5),
+            5 => decode_legacy_windows_name(name.name, EUC_KR),
+            _ => None,
+        };
+        if let Some(value) = decoded
+            && is_usable_name(&value)
+        {
+            return Some(fix_cjk_mojibake(name, value));
+        }
+        return None;
     }
 
     name.to_string()
@@ -151,16 +166,30 @@ fn decode_utf16be_name(bytes: &[u8]) -> Option<String> {
     }
 }
 
-fn is_usable_name(value: &str) -> bool {
-    let value = value.trim_matches('\0').trim();
+fn decode_legacy_windows_name(bytes: &[u8], encoding: &'static Encoding) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
 
-    if value.is_empty() {
+    let (value, had_errors) = encoding.decode_without_bom_handling(bytes);
+    if had_errors {
+        None
+    } else {
+        Some(value.into_owned())
+    }
+}
+
+fn is_usable_name(value: &str) -> bool {
+    let cleaned: String = value.chars().filter(|&ch| ch != '\0').collect();
+    let trimmed = cleaned.trim();
+
+    if trimmed.is_empty() {
         return false;
     }
 
-    !value
+    !trimmed
         .chars()
-        .any(|ch| ch == '\u{FFFD}' || ch == '\0' || (ch.is_control() && !ch.is_whitespace()))
+        .any(|ch| ch == '\u{FFFD}' || (ch.is_control() && !ch.is_whitespace()))
 }
 
 fn analyze_face(face_index: u32, face: &Face<'_>) -> FontFaceAnalysis {
@@ -329,6 +358,7 @@ fn analyze_face(face_index: u32, face: &Face<'_>) -> FontFaceAnalysis {
         full_name: full_name.map(|(_, value)| value),
         postscript_name: postscript_name.map(|(_, value)| value),
         weight_class: Some(face.weight().to_number()),
+        width_class: face.width().to_number(),
         is_bold: face.is_bold(),
         is_italic: face.is_italic() || face.is_oblique(),
         num_glyphs: face.number_of_glyphs(),
@@ -484,7 +514,8 @@ fn platform_id_value(platform_id: PlatformId) -> Option<u16> {
 }
 
 fn normalize_alias(value: &str) -> Option<String> {
-    let normalized = value.trim();
+    let cleaned: String = value.chars().filter(|&ch| ch != '\0').collect();
+    let normalized = cleaned.trim();
 
     if normalized.is_empty() {
         None
@@ -495,9 +526,12 @@ fn normalize_alias(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS};
+    use ttf_parser::PlatformId;
+
     use super::{
-        INDEX_NAME_IDS, format_font_revision, is_regular_subfamily, name_id,
-        parse_version_string_to_fixed,
+        INDEX_NAME_IDS, Name, decode_name_record, format_font_revision, is_gdi_family_name_id,
+        is_regular_subfamily, name_id, normalize_alias, parse_version_string_to_fixed,
     };
 
     #[test]
@@ -506,6 +540,8 @@ mod tests {
         assert!(INDEX_NAME_IDS.contains(&name_id::TYPOGRAPHIC_SUBFAMILY));
         assert!(INDEX_NAME_IDS.contains(&name_id::WWS_FAMILY));
         assert!(INDEX_NAME_IDS.contains(&name_id::WWS_SUBFAMILY));
+        assert!(is_gdi_family_name_id(name_id::FAMILY));
+        assert!(!is_gdi_family_name_id(name_id::TYPOGRAPHIC_FAMILY));
     }
 
     #[test]
@@ -522,5 +558,48 @@ mod tests {
         assert!(is_regular_subfamily("常规"));
         assert!(!is_regular_subfamily("Bold"));
         assert!(!is_regular_subfamily("粗体"));
+    }
+
+    #[test]
+    fn decodes_windows_legacy_cjk_encodings_and_strips_embedded_nuls() {
+        let cases = [
+            (2u16, SHIFT_JIS, "ＭＳ ゴシック"),
+            (3u16, GB18030, "方正兰亭黑_GBK"),
+            (4u16, BIG5, "華康少女文字W5"),
+            (5u16, EUC_KR, "굴림체"),
+        ];
+
+        for (encoding_id, enc, expected) in cases {
+            let (bytes, _, had_err) = enc.encode(expected);
+            assert!(!had_err);
+            let rec = Name {
+                platform_id: PlatformId::Windows,
+                encoding_id,
+                language_id: 0x0409,
+                name_id: name_id::FAMILY,
+                name: &bytes,
+            };
+            let decoded = decode_name_record(&rec)
+                .and_then(|s| normalize_alias(&s))
+                .expect("legacy CJK Windows name decodes");
+            assert_eq!(decoded, expected);
+        }
+
+        // Embedded NULs inside UTF-16BE name records are cleaned instead of dropping the alias.
+        let utf16_with_nul: Vec<u8> = "Foo\0Bar"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let rec = Name {
+            platform_id: PlatformId::Windows,
+            encoding_id: 1,
+            language_id: 0x0409,
+            name_id: name_id::FAMILY,
+            name: &utf16_with_nul,
+        };
+        let decoded = decode_name_record(&rec)
+            .and_then(|s| normalize_alias(&s))
+            .expect("UTF-16BE with embedded NUL decodes");
+        assert_eq!(decoded, "FooBar");
     }
 }

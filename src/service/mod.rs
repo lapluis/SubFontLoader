@@ -16,6 +16,7 @@ use crate::{
     font::{self, format_font_revision, style_match::StyleMatchQuality},
     index::{
         FontIndex, cached_system_font_library_with, canonicalize_font_root, inspect_existing_index,
+        invalidate_system_font_library as clear_system_font_cache, is_recoverable_index_error,
     },
     model::FontSpecRequest,
     scanner,
@@ -28,7 +29,7 @@ pub use crate::{
     font_loader::{FailedFont, LoadSummary, LoadedFont, UnloadSummary},
     index::{
         FontIndexInspection, FontMatch, IndexProgress, ResolveReport, ResolvedFont, ScanSummary,
-        is_index_cancelled,
+        invalidate_system_font_library, is_index_cancelled,
     },
     model::normalize_font_name,
     scanner::DroppedInputKind,
@@ -140,23 +141,31 @@ pub fn update_or_rebuild_index_with_cancel<F>(
 where
     F: FnMut(IndexProgress),
 {
+    clear_system_font_cache();
     let mut index = FontIndex::open(db_path)?;
     let font_root = canonicalize_font_root(font_root)?;
-    let (font_paths, scan_warnings) = scanner::discover_fonts_lossy(&font_root, true);
+    let discovery = scanner::discover_fonts_detailed(&font_root, true);
 
-    match index.active_font_root()? {
+    let active_root = match index.active_font_root() {
+        Ok(root) => root,
+        Err(error) if is_recoverable_index_error(&error) => None,
+        Err(error) => return Err(error),
+    };
+
+    match active_root {
         Some(active_root) if scanner::paths_equal(&active_root, &font_root) => index
             .update_bound_root_with_cancel(
                 &font_root,
-                &font_paths,
-                &scan_warnings,
+                &discovery.paths,
+                &discovery.inaccessible_dirs,
+                &discovery.warnings,
                 on_progress,
                 cancel,
             ),
         _ => index.rebuild_root_with_cancel(
             &font_root,
-            &font_paths,
-            &scan_warnings,
+            &discovery.paths,
+            &discovery.warnings,
             on_progress,
             cancel,
         ),
@@ -173,6 +182,7 @@ pub fn switch_font_root_with_cancel<F>(
 where
     F: FnMut(IndexProgress),
 {
+    clear_system_font_cache();
     let loaded_before = session.loaded_count();
     let unload_error = session.unload_all().err().map(|error| format!("{error:#}"));
     let unloaded_count = loaded_before.saturating_sub(session.loaded_count());
@@ -249,7 +259,13 @@ where
         scanner::prepare_subtitle_inputs(inputs).context("failed to prepare subtitle inputs")?;
     let subtitles = &prepared.paths;
     if subtitles.is_empty() {
-        bail!("no supported subtitle files (.ass, .ssa) were found");
+        if prepared.warnings.is_empty() {
+            bail!("no supported subtitle files (.ass, .ssa) were found");
+        }
+        bail!(
+            "no supported subtitle files (.ass, .ssa) were found:\n{}",
+            prepared.warnings.join("\n")
+        );
     }
 
     let font_report = subtitle::analyze_subtitle_font_report_with_options(
@@ -286,7 +302,7 @@ where
     collect_subtitle_diagnostics(
         &font_report,
         &query_session,
-        system_lib,
+        system_lib.as_deref(),
         &mut check_warnings,
     );
 
@@ -303,7 +319,7 @@ where
     for spec in &font_report.required_specs {
         let local_res = query_session.match_spec(spec)?;
 
-        if let Some(sys_lib) = system_lib
+        if let Some(sys_lib) = system_lib.as_deref()
             && let Some(sys_match) =
                 sys_lib.match_spec(&spec.font_name, spec.weight, spec.is_italic)
         {
@@ -329,6 +345,16 @@ where
                             location: "Windows Fonts".to_owned(),
                         });
                     }
+                } else if let Some(style_warn) = sys_match.style_warning
+                    && seen_style_warns.insert(style_warn.clone())
+                {
+                    check_warnings.push(CheckWarning {
+                        kind: CheckWarningKind::FontCompatibility,
+                        status: "Style Fallback".to_owned(),
+                        item: spec.font_name.clone(),
+                        detail: style_warn,
+                        location: "Windows Fonts".to_owned(),
+                    });
                 }
                 insert_ci_vec_or_set(&mut system_aliases_set, &spec.font_name);
                 glyph_targets.push((
@@ -409,7 +435,6 @@ where
         missing: missing_names,
         unique_font_paths: Vec::new(),
         duplicate_conflicts,
-        style_warnings: Vec::new(),
     };
 
     let mut seen_unique_paths = HashSet::new();
@@ -478,7 +503,7 @@ where
     struct DirectFontCandidate {
         path: PathBuf,
         aliases: Vec<String>,
-        primary_face_keys: Vec<(String, u16, bool)>,
+        primary_face_keys: Vec<(String, u16, bool, u16)>,
         max_revision: u32,
         modified_nanos: i64,
     }
@@ -517,6 +542,7 @@ where
                             normalize_font_name(family),
                             face.weight_class.unwrap_or(400),
                             face.is_italic,
+                            face.width_class,
                         ));
                     } else if let Some(full) = &face.full_name {
                         push_unique_alias(&mut aliases, full.clone());
@@ -524,6 +550,7 @@ where
                             normalize_font_name(full),
                             face.weight_class.unwrap_or(400),
                             face.is_italic,
+                            face.width_class,
                         ));
                     } else {
                         for alias in &face.aliases {
@@ -569,7 +596,7 @@ where
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    let mut claimed_faces: BTreeMap<(String, u16, bool), (PathBuf, u32)> = BTreeMap::new();
+    let mut claimed_faces: BTreeMap<(String, u16, bool, u16), (PathBuf, u32)> = BTreeMap::new();
     let mut valid_paths = Vec::new();
     let mut aliases_by_path = BTreeMap::<PathBuf, Vec<String>>::new();
 

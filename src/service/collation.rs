@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    convert::Infallible,
     fs,
     path::PathBuf,
     time::UNIX_EPOCH,
@@ -9,17 +10,22 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     font::{
-        self, format_font_revision, is_family_name_id,
-        style_match::{StyleCandidate, StyleMatchQuality, select_style_candidates},
+        self, format_font_revision,
+        glyphs::GlyphCoverageChecker,
+        is_family_name_id, is_gdi_family_name_id,
+        style_match::{
+            SpecMatchCandidate, StyleCandidate, StyleMatchQuality, format_style_fallback_warning,
+            resolve_spec_with_fallbacks, select_style_candidates,
+        },
     },
-    model::{FontSpecRequest, WeightRequest, normalize_font_name},
+    model::{FontSpecRequest, normalize_font_name},
     scanner::{self, CollationFontInput},
     subtitle::{self, RealStyleLookup, SubtitleAnalyzeOptions, SubtitleFileError},
 };
 
 use super::{
     CheckWarning, CheckWarningKind, FailedFont,
-    diagnostics::{collect_subtitle_diagnostics_with_lookup, verify_glyph_coverage},
+    diagnostics::{collect_subtitle_diagnostics_with_lookup, verify_glyph_coverage_with_checker},
     push_unique_alias,
 };
 
@@ -86,7 +92,13 @@ where
     let prepared =
         scanner::prepare_collation_inputs(inputs).context("failed to prepare collation inputs")?;
     if prepared.subtitles.is_empty() {
-        bail!("no supported subtitle files (.ass, .ssa) were found");
+        if prepared.warnings.is_empty() {
+            bail!("no supported subtitle files (.ass, .ssa) were found");
+        }
+        bail!(
+            "no supported subtitle files (.ass, .ssa) were found:\n{}",
+            prepared.warnings.join("\n")
+        );
     }
 
     let font_report = subtitle::analyze_subtitle_font_report_with_options(
@@ -125,8 +137,12 @@ where
     }
 
     let scanned_font_count = prepared.fonts.len();
-    let (collection, failed_fonts) =
-        InMemoryFontCollection::from_inputs(&prepared.fonts, &mut on_progress);
+    let mut glyph_checker = GlyphCoverageChecker::new();
+    let (collection, failed_fonts) = InMemoryFontCollection::from_inputs(
+        &prepared.fonts,
+        options.check_missing_glyphs.then_some(&mut glyph_checker),
+        &mut on_progress,
+    );
 
     collect_subtitle_diagnostics_with_lookup(&font_report, &collection, &mut check_warnings);
 
@@ -196,7 +212,12 @@ where
     missing_names.retain(|name| !matched_names.contains(&name.to_lowercase()));
 
     if options.check_missing_glyphs {
-        verify_glyph_coverage(&font_report, &glyph_targets, &mut check_warnings);
+        verify_glyph_coverage_with_checker(
+            &font_report,
+            &glyph_targets,
+            &mut glyph_checker,
+            &mut check_warnings,
+        );
     }
 
     let mut used_font_files = Vec::new();
@@ -252,7 +273,9 @@ struct IndexedFaceEntry {
     matched_name: String,
     primary_family_norm: String,
     is_family_match: bool,
+    is_gdi_family_match: bool,
     weight_class: u16,
+    width_class: u16,
     is_bold: bool,
     is_italic: bool,
     num_glyphs: u16,
@@ -268,6 +291,29 @@ struct InMemorySpecMatch {
     style_warning: Option<String>,
 }
 
+impl SpecMatchCandidate for InMemorySpecMatch {
+    fn quality(&self) -> StyleMatchQuality {
+        self.quality
+    }
+
+    fn weight_class(&self) -> u16 {
+        self.winner.weight_class
+    }
+
+    fn is_italic(&self) -> bool {
+        self.winner.is_italic
+    }
+
+    fn matched_name(&self) -> &str {
+        &self.winner.matched_name
+    }
+
+    fn set_quality_and_warning(&mut self, quality: StyleMatchQuality, warning: Option<String>) {
+        self.quality = quality;
+        self.style_warning = warning;
+    }
+}
+
 #[derive(Default)]
 struct InMemoryFontCollection {
     files: Vec<ParsedFontFile>,
@@ -279,13 +325,17 @@ struct InMemoryFontCollection {
 }
 
 impl InMemoryFontCollection {
-    fn from_inputs<F>(inputs: &[CollationFontInput], on_progress: &mut F) -> (Self, Vec<FailedFont>)
+    fn from_inputs<F>(
+        inputs: &[CollationFontInput],
+        mut glyph_checker: Option<&mut GlyphCoverageChecker>,
+        on_progress: &mut F,
+    ) -> (Self, Vec<FailedFont>)
     where
         F: FnMut(usize, usize),
     {
         let mut collection = Self::default();
         let mut failed_fonts = Vec::new();
-        let mut family_styles: HashMap<String, HashSet<(u16, bool)>> = HashMap::new();
+        let mut family_styles: HashMap<String, HashSet<(u16, bool, u16)>> = HashMap::new();
         let total = inputs.len();
         on_progress(0, total);
 
@@ -297,8 +347,18 @@ impl InMemoryFontCollection {
                 .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
                 .unwrap_or(0);
 
-            match font::analyze_font_file(&input.path) {
-                Ok(analysis) => {
+            let analyzed = fs::read(&input.path)
+                .with_context(|| format!("failed to read font file {}", input.path.display()))
+                .and_then(|bytes| {
+                    let analysis = font::analyze_font_data(input.path.clone(), &bytes)?;
+                    Ok((analysis, bytes))
+                });
+
+            match analyzed {
+                Ok((analysis, bytes)) => {
+                    if let Some(checker) = glyph_checker.as_deref_mut() {
+                        checker.cache_font_bytes(input.path.clone(), bytes);
+                    }
                     let mut summary_aliases = Vec::new();
                     for face in &analysis.faces {
                         if let Some(family) = &face.family_name {
@@ -339,16 +399,17 @@ impl InMemoryFontCollection {
                             family_styles
                                 .entry(primary_family_norm.clone())
                                 .or_default()
-                                .insert((weight_class, face.is_italic));
+                                .insert((weight_class, face.is_italic, face.width_class));
                         }
 
-                        let mut seen_face_aliases = HashSet::<(String, bool)>::new();
+                        let mut seen_face_aliases = HashSet::<(String, bool, bool)>::new();
                         for alias in face.aliases {
                             let norm = normalize_font_name(&alias.value);
                             if norm.is_empty() {
                                 continue;
                             }
                             let is_fam = is_family_name_id(alias.name_id);
+                            let is_gdi_fam = is_gdi_family_name_id(alias.name_id);
                             if is_fam {
                                 if is_bold_face && face.is_italic {
                                     collection.real_bold_italic_families.insert(norm.clone());
@@ -359,7 +420,7 @@ impl InMemoryFontCollection {
                                 }
                             }
 
-                            if seen_face_aliases.insert((norm.clone(), is_fam)) {
+                            if seen_face_aliases.insert((norm.clone(), is_fam, is_gdi_fam)) {
                                 collection.alias_entries.entry(norm).or_default().push(
                                     IndexedFaceEntry {
                                         file_idx,
@@ -369,7 +430,9 @@ impl InMemoryFontCollection {
                                         matched_name: alias.value,
                                         primary_family_norm: primary_family_norm.clone(),
                                         is_family_match: is_fam,
+                                        is_gdi_family_match: is_gdi_fam,
                                         weight_class,
+                                        width_class: face.width_class,
                                         is_bold: face.is_bold,
                                         is_italic: face.is_italic,
                                         num_glyphs: face.num_glyphs,
@@ -401,37 +464,10 @@ impl InMemoryFontCollection {
     }
 
     fn match_spec(&self, req: &FontSpecRequest) -> Option<InMemorySpecMatch> {
-        let direct = self.match_spec_exact_name(&req.font_name, req);
-        if direct
-            .as_ref()
-            .is_some_and(|res| res.quality == StyleMatchQuality::ExactFace)
-        {
-            return direct;
-        }
-
-        if let Some(suffix) = style_redirect_suffix(req.weight, req.is_italic) {
-            let suffixed = format!("{}{suffix}", req.font_name);
-            let redirected_req = FontSpecRequest {
-                font_name: req.font_name.clone(),
-                weight: WeightRequest::Regular,
-                is_italic: false,
-            };
-            if let Some(mut redirected) = self.match_spec_exact_name(&suffixed, &redirected_req) {
-                redirected.quality = StyleMatchQuality::ExactFace;
-                redirected.style_warning = None;
-                return Some(redirected);
-            }
-        }
-
-        if direct.is_some() {
-            return direct;
-        }
-
-        if let Some(stripped) = strip_explicit_regular_suffix(&req.font_name) {
-            return self.match_spec_exact_name(stripped, req);
-        }
-
-        None
+        let Ok(matched) = resolve_spec_with_fallbacks::<_, Infallible, _>(req, |lookup_name, r| {
+            Ok(self.match_spec_exact_name(lookup_name, r))
+        });
+        matched
     }
 
     fn match_spec_exact_name(
@@ -454,9 +490,8 @@ impl InMemoryFontCollection {
         for entry in entries {
             let key = (entry.file_idx, entry.face_index);
             if let Some(&idx) = face_map.get(&key) {
-                if entry.is_family_match {
-                    face_entries[idx].is_family_match = true;
-                }
+                face_entries[idx].is_family_match |= entry.is_family_match;
+                face_entries[idx].is_gdi_family_match |= entry.is_gdi_family_match;
             } else {
                 let idx = face_entries.len();
                 face_map.insert(key, idx);
@@ -471,7 +506,9 @@ impl InMemoryFontCollection {
             .map(|(idx, entry)| StyleCandidate {
                 index: idx,
                 is_family_match: entry.is_family_match,
+                is_gdi_family_match: entry.is_gdi_family_match,
                 weight_class: entry.weight_class,
+                width_class: entry.width_class,
                 is_bold: entry.is_bold,
                 is_italic: entry.is_italic,
                 num_glyphs: entry.num_glyphs,
@@ -503,24 +540,13 @@ impl InMemoryFontCollection {
         let winner = competing[0].clone();
         let duplicate_detail = build_duplicate_detail(&competing);
 
-        let style_warning = if outcome.faux_bold_ineffective {
-            Some(format!(
-                "Font '{}' uses \\b1 on single heavy face '{}' (weight {}), which cannot synthesize faux bold",
-                req.font_name, winner.matched_name, winner.weight_class
-            ))
-        } else if outcome.quality == StyleMatchQuality::ClosestFallback {
-            Some(format!(
-                "Font '{}' requested ({}, italic={}) had no exact style match; fell back to '{}' (weight {}, italic={})",
-                req.font_name,
-                req.weight.label(),
-                req.is_italic,
-                winner.matched_name,
-                winner.weight_class,
-                winner.is_italic
-            ))
-        } else {
-            None
-        };
+        let style_warning = format_style_fallback_warning(
+            req,
+            &outcome,
+            &winner.matched_name,
+            winner.weight_class,
+            winner.is_italic,
+        );
 
         Some(InMemorySpecMatch {
             winner,
@@ -532,9 +558,9 @@ impl InMemoryFontCollection {
 
     fn count_total_family_faces(&self, entries: &[IndexedFaceEntry]) -> usize {
         let mut max_faces = 1usize;
-        let mut distinct = HashSet::<(u16, bool)>::new();
+        let mut distinct = HashSet::<(u16, bool, u16)>::new();
         for entry in entries {
-            distinct.insert((entry.weight_class, entry.is_italic));
+            distinct.insert((entry.weight_class, entry.is_italic, entry.width_class));
             if let Some(&count) = self.family_distinct_styles.get(&entry.primary_family_norm) {
                 max_faces = max_faces.max(count);
             }
@@ -588,26 +614,6 @@ fn build_duplicate_detail(sorted_competing: &[IndexedFaceEntry]) -> Option<Strin
         format_font_revision(winner.font_revision),
         skipped.join(", ")
     ))
-}
-
-fn style_redirect_suffix(weight_req: WeightRequest, italic_req: bool) -> Option<&'static str> {
-    let bold = weight_req.is_bold_flag();
-    match (bold, italic_req) {
-        (true, true) => Some(" Bold Italic"),
-        (true, false) => Some(" Bold"),
-        (false, true) => Some(" Italic"),
-        (false, false) => None,
-    }
-}
-
-fn strip_explicit_regular_suffix(name: &str) -> Option<&str> {
-    let trimmed = name.trim();
-    let prefix_len = trimmed.len().checked_sub(" Regular".len())?;
-    let suffix = trimmed.get(prefix_len..)?;
-    suffix
-        .eq_ignore_ascii_case(" Regular")
-        .then(|| trimmed[..prefix_len].trim_end())
-        .filter(|base| !base.is_empty())
 }
 
 #[cfg(test)]

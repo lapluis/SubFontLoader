@@ -1,18 +1,22 @@
 use std::{
     collections::{HashMap, HashSet},
+    convert::Infallible,
     path::PathBuf,
-    sync::OnceLock,
+    sync::{Arc, RwLock},
 };
 
 use crate::{
     font::{
-        analyze_font_file, is_family_name_id,
-        style_match::{StyleCandidate, StyleMatchQuality, select_style_candidates},
+        analyze_font_file, is_family_name_id, is_gdi_family_name_id,
+        style_match::{
+            SpecMatchCandidate, StyleCandidate, StyleMatchQuality, format_style_fallback_warning,
+            resolve_spec_with_fallbacks, select_style_candidates,
+        },
     },
-    model::{WeightRequest, normalize_font_name},
+    model::{FontSpecRequest, WeightRequest, normalize_font_name},
 };
 
-static SYSTEM_FONT_LIBRARY: OnceLock<SystemFontLibrary> = OnceLock::new();
+static SYSTEM_FONT_LIBRARY: RwLock<Option<Arc<SystemFontLibrary>>> = RwLock::new(None);
 
 #[derive(Debug, Clone)]
 pub struct SystemFontFace {
@@ -21,6 +25,7 @@ pub struct SystemFontFace {
     pub primary_family_norm: String,
     pub display_name: String,
     pub weight_class: u16,
+    pub width_class: u16,
     pub is_bold: bool,
     pub is_italic: bool,
     pub num_glyphs: u16,
@@ -33,13 +38,47 @@ pub struct SystemStyleMatch {
     pub face: SystemFontFace,
     pub quality: StyleMatchQuality,
     pub faux_bold_ineffective: bool,
+    pub style_warning: Option<String>,
+}
+
+impl SpecMatchCandidate for SystemStyleMatch {
+    fn quality(&self) -> StyleMatchQuality {
+        self.quality
+    }
+
+    fn weight_class(&self) -> u16 {
+        self.face.weight_class
+    }
+
+    fn is_italic(&self) -> bool {
+        self.face.is_italic
+    }
+
+    fn matched_name(&self) -> &str {
+        &self.face.display_name
+    }
+
+    fn set_quality_and_warning(&mut self, quality: StyleMatchQuality, warning: Option<String>) {
+        self.quality = quality;
+        if warning.is_none() {
+            self.faux_bold_ineffective = false;
+        }
+        self.style_warning = warning;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AliasFaceBinding {
+    face_idx: usize,
+    is_family_match: bool,
+    is_gdi_family_match: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct SystemFontLibrary {
     pub aliases: HashSet<String>,
     pub faces: Vec<SystemFontFace>,
-    alias_to_faces: HashMap<String, Vec<(usize, bool)>>,
+    alias_to_faces: HashMap<String, Vec<AliasFaceBinding>>,
     family_face_counts: HashMap<String, usize>,
     real_bold_families: HashSet<String>,
     real_italic_families: HashSet<String>,
@@ -69,42 +108,31 @@ impl SystemFontLibrary {
         weight_req: WeightRequest,
         italic_req: bool,
     ) -> Option<SystemStyleMatch> {
-        let norm = normalize_font_name(font_name);
+        if normalize_font_name(font_name).is_empty() {
+            return None;
+        }
+        let req = FontSpecRequest {
+            font_name: font_name.to_owned(),
+            weight: weight_req,
+            is_italic: italic_req,
+        };
+        let Ok(matched) =
+            resolve_spec_with_fallbacks::<_, Infallible, _>(&req, |lookup_name, r| {
+                Ok(self.match_exact_name(lookup_name, r))
+            });
+        matched
+    }
+
+    fn match_exact_name(
+        &self,
+        lookup_name: &str,
+        req: &FontSpecRequest,
+    ) -> Option<SystemStyleMatch> {
+        let norm = normalize_font_name(lookup_name);
         if norm.is_empty() {
             return None;
         }
-
-        let direct = self.match_norm(&norm, weight_req, italic_req);
-        if direct
-            .as_ref()
-            .is_some_and(|m| m.quality == StyleMatchQuality::ExactFace)
-        {
-            return direct;
-        }
-
-        // ListAssFonts style-suffix redirect fallback (e.g. family "Arial" + \b1 -> "Arial Bold")
-        if let Some(suffixed) = style_redirect_suffix(weight_req, italic_req) {
-            let suffixed_norm = normalize_font_name(&format!("{font_name}{suffixed}"));
-            if let Some(redirected) = self.match_norm(&suffixed_norm, WeightRequest::Regular, false)
-            {
-                return Some(SystemStyleMatch {
-                    face: redirected.face,
-                    quality: StyleMatchQuality::ExactFace,
-                    faux_bold_ineffective: false,
-                });
-            }
-        }
-
-        direct
-    }
-
-    fn match_norm(
-        &self,
-        norm: &str,
-        weight_req: WeightRequest,
-        italic_req: bool,
-    ) -> Option<SystemStyleMatch> {
-        let entries = self.alias_to_faces.get(norm)?;
+        let entries = self.alias_to_faces.get(&norm)?;
         if entries.is_empty() {
             return None;
         }
@@ -112,8 +140,8 @@ impl SystemFontLibrary {
         let mut candidates = Vec::with_capacity(entries.len());
         let mut max_family_faces = 1usize;
 
-        for &(face_idx, is_family_match) in entries {
-            let face = &self.faces[face_idx];
+        for binding in entries {
+            let face = &self.faces[binding.face_idx];
             let fam_count = self
                 .family_face_counts
                 .get(&face.primary_family_norm)
@@ -121,9 +149,11 @@ impl SystemFontLibrary {
                 .unwrap_or(1);
             max_family_faces = max_family_faces.max(fam_count);
             candidates.push(StyleCandidate {
-                index: face_idx,
-                is_family_match,
+                index: binding.face_idx,
+                is_family_match: binding.is_family_match,
+                is_gdi_family_match: binding.is_gdi_family_match,
                 weight_class: face.weight_class,
+                width_class: face.width_class,
                 is_bold: face.is_bold,
                 is_italic: face.is_italic,
                 num_glyphs: face.num_glyphs,
@@ -132,41 +162,31 @@ impl SystemFontLibrary {
         }
 
         let outcome =
-            select_style_candidates(&candidates, max_family_faces, weight_req, italic_req)?;
+            select_style_candidates(&candidates, max_family_faces, req.weight, req.is_italic)?;
         let best_idx = *outcome
             .selected_indices
             .iter()
             .max_by_key(|&&idx| self.faces[idx].font_revision)?;
+        let face = self.faces[best_idx].clone();
+        let style_warning = format_style_fallback_warning(
+            req,
+            &outcome,
+            &face.display_name,
+            face.weight_class,
+            face.is_italic,
+        );
 
         Some(SystemStyleMatch {
-            face: self.faces[best_idx].clone(),
+            face,
             quality: outcome.quality,
             faux_bold_ineffective: outcome.faux_bold_ineffective,
+            style_warning,
         })
     }
-}
 
-pub fn cached_system_font_library_with<F>(discover_paths: F) -> &'static SystemFontLibrary
-where
-    F: FnOnce() -> Vec<PathBuf>,
-{
-    SYSTEM_FONT_LIBRARY.get_or_init(|| SystemFontLibrary::from_paths(&discover_paths()))
-}
-
-fn style_redirect_suffix(weight_req: WeightRequest, italic_req: bool) -> Option<&'static str> {
-    let bold = weight_req.is_bold_flag();
-    match (bold, italic_req) {
-        (true, true) => Some(" Bold Italic"),
-        (true, false) => Some(" Bold"),
-        (false, true) => Some(" Italic"),
-        (false, false) => None,
-    }
-}
-
-impl SystemFontLibrary {
     pub fn from_paths(candidate_paths: &[PathBuf]) -> Self {
         let mut lib = SystemFontLibrary::default();
-        let mut family_distinct_styles: HashMap<String, HashSet<(u16, bool)>> = HashMap::new();
+        let mut family_distinct_styles: HashMap<String, HashSet<(u16, bool, u16)>> = HashMap::new();
 
         for font_path in candidate_paths {
             let Ok(analysis) = analyze_font_file(font_path) else {
@@ -197,6 +217,7 @@ impl SystemFontLibrary {
                     primary_family_norm: primary_family_norm.clone(),
                     display_name,
                     weight_class,
+                    width_class: face.width_class,
                     is_bold: face.is_bold,
                     is_italic: face.is_italic,
                     num_glyphs: face.num_glyphs,
@@ -208,11 +229,13 @@ impl SystemFontLibrary {
                     family_distinct_styles
                         .entry(primary_family_norm)
                         .or_default()
-                        .insert((weight_class, face.is_italic));
+                        .insert((weight_class, face.is_italic, face.width_class));
                 }
 
                 let mut face_family_norms = Vec::new();
-                let mut seen_face_alias = HashSet::new();
+                // Fold all aliases of this single face by normalized name so each face_idx
+                // appears at most once per normalized alias key.
+                let mut folded_face_aliases: HashMap<String, (bool, bool)> = HashMap::new();
                 for alias in face.aliases {
                     let normalized = normalize_font_name(&alias.value);
                     if normalized.is_empty() {
@@ -220,15 +243,24 @@ impl SystemFontLibrary {
                     }
                     lib.aliases.insert(normalized.clone());
                     let is_fam = is_family_name_id(alias.name_id);
+                    let is_gdi_fam = is_gdi_family_name_id(alias.name_id);
                     if is_fam {
                         face_family_norms.push(normalized.clone());
                     }
-                    if seen_face_alias.insert((normalized.clone(), is_fam)) {
-                        lib.alias_to_faces
-                            .entry(normalized)
-                            .or_default()
-                            .push((face_idx, is_fam));
-                    }
+                    let flags = folded_face_aliases.entry(normalized).or_default();
+                    flags.0 |= is_fam;
+                    flags.1 |= is_gdi_fam;
+                }
+
+                for (normalized, (is_family_match, is_gdi_family_match)) in folded_face_aliases {
+                    lib.alias_to_faces
+                        .entry(normalized)
+                        .or_default()
+                        .push(AliasFaceBinding {
+                            face_idx,
+                            is_family_match,
+                            is_gdi_family_match,
+                        });
                 }
 
                 for fam_norm in face_family_norms {
@@ -248,5 +280,64 @@ impl SystemFontLibrary {
         }
 
         lib
+    }
+}
+
+pub fn cached_system_font_library_with<F>(discover_paths: F) -> Arc<SystemFontLibrary>
+where
+    F: FnOnce() -> Vec<PathBuf>,
+{
+    if let Ok(guard) = SYSTEM_FONT_LIBRARY.read()
+        && let Some(lib) = guard.as_ref()
+    {
+        return Arc::clone(lib);
+    }
+
+    let built = Arc::new(SystemFontLibrary::from_paths(&discover_paths()));
+    if let Ok(mut guard) = SYSTEM_FONT_LIBRARY.write() {
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
+        *guard = Some(Arc::clone(&built));
+    }
+    built
+}
+
+pub fn invalidate_system_font_library() {
+    if let Ok(mut guard) = SYSTEM_FONT_LIBRARY.write() {
+        *guard = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn system_font_library_cache_reloads_after_invalidation() {
+        invalidate_system_font_library();
+        let calls = AtomicUsize::new(0);
+
+        let first = cached_system_font_library_with(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        });
+        let second = cached_system_font_library_with(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        invalidate_system_font_library();
+        let third = cached_system_font_library_with(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&first, &third));
+        invalidate_system_font_library();
     }
 }

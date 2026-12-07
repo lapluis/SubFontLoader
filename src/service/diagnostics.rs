@@ -126,9 +126,19 @@ pub(super) fn verify_glyph_coverage(
     out: &mut Vec<CheckWarning>,
 ) {
     let mut checker = GlyphCoverageChecker::new();
+    verify_glyph_coverage_with_checker(report, targets, &mut checker, out);
+}
+
+pub(super) fn verify_glyph_coverage_with_checker(
+    report: &subtitle::SubtitleFontReport,
+    targets: &[(FontSpecRequest, PathBuf, u32, String)],
+    checker: &mut GlyphCoverageChecker,
+    out: &mut Vec<CheckWarning>,
+) {
     // Aggregate missing characters per font name across its specs: font_name -> char -> sub_path -> lines
     let mut missing_by_font: BTreeMap<String, (PathBuf, CharFileLinesMap)> = BTreeMap::new();
     let mut no_cmap_fonts = BTreeSet::<String>::new();
+    let mut read_failed_fonts = HashSet::<(String, PathBuf)>::new();
 
     for (spec, font_path, face_index, display_name) in targets {
         let Some(char_locs) = report.spec_char_locations.get(spec) else {
@@ -170,7 +180,17 @@ pub(super) fn verify_glyph_coverage(
                     });
                 }
             }
-            FaceGlyphCheck::ReadFailed(_) => {}
+            FaceGlyphCheck::ReadFailed(error) => {
+                if read_failed_fonts.insert((display_name.to_lowercase(), font_path.clone())) {
+                    out.push(CheckWarning {
+                        kind: CheckWarningKind::InputOrIndex,
+                        status: "Font Read Error".to_owned(),
+                        item: display_name.clone(),
+                        detail: format!("Failed to read font for glyph check: {error}"),
+                        location: font_path.display().to_string(),
+                    });
+                }
+            }
         }
     }
 

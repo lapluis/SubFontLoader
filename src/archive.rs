@@ -184,10 +184,14 @@ pub fn extract_zip(archive: &Path, destination: &Path) -> Result<()> {
             .by_index(index)
             .with_context(|| format!("failed to read ZIP entry #{index}"))?;
         let entry_name = entry.name().to_string();
-        let Some(relative_path) = entry.enclosed_name() else {
+        if entry.is_symlink() {
+            budget.check_entry(&entry_name, entry.size())?;
+            continue;
+        }
+        let Some(enclosed_path) = entry.enclosed_name() else {
             bail!("ZIP entry has an unsafe path: {entry_name}");
         };
-        let output_path = destination.join(relative_path);
+        let output_path = safe_destination(destination, &enclosed_path)?;
         budget.check_entry(&entry_name, entry.size())?;
 
         if entry.is_dir() {
@@ -227,6 +231,23 @@ pub fn extract_7z(archive: &Path, destination: &Path) -> Result<()> {
     let mut budget = ExtractionBudget::new();
 
     sevenz_rust2::decompress_file_with_extract_fn(archive, destination, |entry, reader, _| {
+        if entry.is_anti_item() || is_7z_symlink_or_reparse(entry) {
+            budget
+                .check_entry(entry.name(), entry.size())
+                .map_err(anyhow_to_io)?;
+            if entry.has_stream() && entry.size() > 0 {
+                copy_entry(entry.name(), reader, &mut io::sink(), &mut budget).map_err(
+                    |error| {
+                        io_error_with_context(
+                            anyhow_to_io(error),
+                            format!("failed to drain skipped 7z entry {}", entry.name()),
+                        )
+                    },
+                )?;
+            }
+            return Ok(true);
+        }
+
         let output_path = safe_destination_io(destination, Path::new(entry.name()))?;
         budget
             .check_entry(entry.name(), entry.size())
@@ -297,9 +318,18 @@ pub fn extract_rar(archive: &Path, destination: &Path) -> Result<()> {
         let entry = entry_cursor.entry();
         let entry_name = entry.filename.clone();
         let is_directory = entry.is_directory();
+        let file_attr = entry.file_attr;
         let unpacked_size = entry.unpacked_size;
         let entry_label = entry_name.to_string_lossy().into_owned();
         budget.check_entry(&entry_label, unpacked_size)?;
+
+        if is_rar_symlink_or_reparse(file_attr) {
+            cursor = entry_cursor.skip().with_context(|| {
+                format!("failed to skip RAR special entry {}", entry_name.display())
+            })?;
+            continue;
+        }
+
         let output_path = safe_destination(destination, &entry_name)?;
 
         if is_directory {
@@ -317,13 +347,19 @@ pub fn extract_rar(archive: &Path, destination: &Path) -> Result<()> {
 
         create_parent_dirs(&output_path)
             .with_context(|| format!("failed to prepare RAR entry {}", output_path.display()))?;
-        cursor = entry_cursor.extract_to(&output_path).with_context(|| {
-            format!(
-                "failed to extract RAR entry {} to {}",
-                entry_name.display(),
-                output_path.display()
-            )
-        })?;
+        cursor = match entry_cursor.extract_to(&output_path) {
+            Ok(next) => next,
+            Err(error) => {
+                let _ = fs::remove_file(&output_path);
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to extract RAR entry {} to {}",
+                        entry_name.display(),
+                        output_path.display()
+                    )
+                });
+            }
+        };
         let actual_written = fs::metadata(&output_path)
             .with_context(|| {
                 format!(
@@ -362,12 +398,76 @@ fn safe_destination(root: &Path, entry_path: &Path) -> Result<PathBuf> {
     Ok(output_path)
 }
 
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const UNIX_S_IFMT: u32 = 0o170000;
+const UNIX_S_IFLNK: u32 = 0o120000;
+
+fn is_7z_symlink_or_reparse(entry: &sevenz_rust2::ArchiveEntry) -> bool {
+    if !entry.has_windows_attributes {
+        return false;
+    }
+    let attrs = entry.windows_attributes();
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || ((attrs >> 16) & UNIX_S_IFMT) == UNIX_S_IFLNK
+}
+
+fn is_rar_symlink_or_reparse(file_attr: u32) -> bool {
+    (file_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (file_attr & UNIX_S_IFMT) == UNIX_S_IFLNK
+        || ((file_attr >> 16) & UNIX_S_IFMT) == UNIX_S_IFLNK
+}
+
+fn is_windows_reserved_device_name(component: &str) -> bool {
+    let trimmed = component.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    if let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
+        return matches!(
+            rest,
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00B9}"
+                | "\u{00B2}"
+                | "\u{00B3}"
+        );
+    }
+    false
+}
+
 fn safe_relative_path(path: &Path) -> Result<PathBuf> {
     let mut relative_path = PathBuf::new();
 
     for component in path.components() {
         match component {
-            Component::Normal(value) => relative_path.push(value),
+            Component::Normal(value) => {
+                let text = value.to_string_lossy();
+                if text.contains(':')
+                    || text.contains('\0')
+                    || text.ends_with([' ', '.'])
+                    || is_windows_reserved_device_name(&text)
+                {
+                    bail!(
+                        "archive entry has an invalid or reserved Windows path component: {}",
+                        path.display()
+                    );
+                }
+                relative_path.push(value);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
                 bail!("archive entry has an unsafe path: {}", path.display());
@@ -516,6 +616,34 @@ mod tests {
         let extraction = extract_to_temp(&zip_path)?;
         let extracted = fs::read_to_string(extraction.root().join("nested").join("sub.ass"))?;
         assert!(extracted.contains("Title: Test"));
+        Ok(())
+    }
+
+    #[test]
+    fn safe_relative_path_rejects_windows_reserved_devices_and_skips_zip_symlinks() -> Result<()> {
+        assert!(safe_relative_path(Path::new("NUL.ttf")).is_err());
+        assert!(safe_relative_path(Path::new("fonts/com1.ass")).is_err());
+        assert!(safe_relative_path(Path::new("fonts/font.ttf:ads")).is_err());
+        assert!(safe_relative_path(Path::new("fonts/trailing.")).is_err());
+
+        let temp_dir = tempfile::tempdir()?;
+        let zip_path = temp_dir.path().join("with_symlink.zip");
+        {
+            let file = File::create(&zip_path)?;
+            let mut writer = zip::ZipWriter::new(file);
+            writer.add_symlink(
+                "escape_link.ass",
+                "../outside.ass",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            writer.start_file("real.ass", zip::write::SimpleFileOptions::default())?;
+            writer.write_all(b"[Script Info]\nTitle: Real\n")?;
+            writer.finish()?;
+        }
+
+        let extraction = extract_to_temp(&zip_path)?;
+        assert!(!extraction.root().join("escape_link.ass").exists());
+        assert!(extraction.root().join("real.ass").is_file());
         Ok(())
     }
 }

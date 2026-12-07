@@ -890,6 +890,7 @@ mod tests {
             canonical_path: path.to_path_buf(),
             face_index: 0,
             weight_class: None,
+            width_class: 5,
             is_bold: false,
             is_italic: false,
             num_glyphs: 0,

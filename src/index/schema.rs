@@ -13,7 +13,7 @@ use crate::{font::FontFileAnalysis, model::normalize_font_name};
 use super::store::{path_to_db_text, unix_timestamp_now};
 
 /// Current redb index schema version.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 /// Key of the metadata record stored in [`META_TABLE`].
 pub(super) const META_KEY: &str = "state";
 pub(super) const REVERSE_NAME_IDS: &[u16] = &[
@@ -76,6 +76,7 @@ pub struct FontFaceIndexRecord {
     pub face_index: u32,
     pub primary_family_norm: String,
     pub weight_class: u16,
+    pub width_class: u16,
     pub is_bold: bool,
     pub is_italic: bool,
     pub num_glyphs: u16,
@@ -92,7 +93,6 @@ pub struct FontFileIndexRecord {
 
     pub extension: FontExtension,
 
-    #[serde(default)]
     pub faces: Vec<FontFaceIndexRecord>,
 
     pub names: Vec<FontNameRecord>,
@@ -106,14 +106,36 @@ pub struct FontNameRecord {
     pub name_norm: String,
 }
 
+#[derive(Debug)]
+pub(super) struct CorruptIndexRecordError(String);
+
+impl std::fmt::Display for CorruptIndexRecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "corrupt redb font index record: {}", self.0)
+    }
+}
+
+impl std::error::Error for CorruptIndexRecordError {}
+
+pub(super) fn is_corrupt_index_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CorruptIndexRecordError>().is_some()
+}
+
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     bincode::serde::encode_to_vec(value, bincode::config::standard())
         .context("failed to serialize redb font index record")
 }
 
 pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let (value, _) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-        .context("failed to deserialize redb font index record")?;
+    let (value, consumed) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+        .map_err(|err| CorruptIndexRecordError(err.to_string()))?;
+    if consumed != bytes.len() {
+        return Err(CorruptIndexRecordError(format!(
+            "trailing bytes after record ({consumed} != {})",
+            bytes.len()
+        ))
+        .into());
+    }
     Ok(value)
 }
 
@@ -145,6 +167,7 @@ pub(super) fn collect_face_records(analysis: &FontFileAnalysis) -> Vec<FontFaceI
                 face_index: face.face_index,
                 primary_family_norm,
                 weight_class: face.weight_class.unwrap_or(400),
+                width_class: face.width_class,
                 is_bold: face.is_bold,
                 is_italic: face.is_italic,
                 num_glyphs: face.num_glyphs,
@@ -377,6 +400,7 @@ mod tests {
                 full_name: Some("Test Sans".to_owned()),
                 postscript_name: None,
                 weight_class: Some(400),
+                width_class: 5,
                 is_bold: false,
                 is_italic: false,
                 num_glyphs: 100,
@@ -413,5 +437,21 @@ mod tests {
         assert_eq!(collected.len(), 1);
         assert_eq!(collected[0].name, "Test Sans");
         assert_eq!(collected[0].name_id, name_id::FAMILY);
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes_as_corrupt_index_record() {
+        let meta = MetaRecord {
+            schema_version: SCHEMA_VERSION,
+            root_path: "D:\\Fonts".to_owned(),
+            scanned_at: 100,
+            total_font_files: 5,
+        };
+        let mut encoded = encode(&meta).unwrap();
+        assert!(decode::<MetaRecord>(&encoded).is_ok());
+
+        encoded.push(0xFF);
+        let err = decode::<MetaRecord>(&encoded).unwrap_err();
+        assert!(is_corrupt_index_error(&err));
     }
 }

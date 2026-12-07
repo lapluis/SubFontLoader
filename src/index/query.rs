@@ -10,10 +10,13 @@ use redb::{ReadOnlyMultimapTable, ReadOnlyTable, ReadableDatabase};
 
 use crate::{
     font::{
-        format_font_revision, is_family_name_id,
-        style_match::{StyleCandidate, StyleMatchQuality, select_style_candidates},
+        format_font_revision, is_family_name_id, is_gdi_family_name_id,
+        style_match::{
+            NORMAL_WIDTH_CLASS, SpecMatchCandidate, StyleCandidate, StyleMatchQuality,
+            format_style_fallback_warning, resolve_spec_with_fallbacks, select_style_candidates,
+        },
     },
-    model::{FontSpecRequest, WeightRequest, normalize_font_name},
+    model::{FontSpecRequest, normalize_font_name},
 };
 
 use super::{
@@ -34,6 +37,7 @@ pub struct FontMatch {
     pub canonical_path: PathBuf,
     pub face_index: u32,
     pub weight_class: Option<u16>,
+    pub width_class: u16,
     pub is_bold: bool,
     pub is_italic: bool,
     pub num_glyphs: u16,
@@ -77,13 +81,35 @@ pub struct SpecMatchResult {
     pub style_warning: Option<String>,
 }
 
+impl SpecMatchCandidate for SpecMatchResult {
+    fn quality(&self) -> StyleMatchQuality {
+        self.quality
+    }
+
+    fn weight_class(&self) -> u16 {
+        self.selected_match.weight_class.unwrap_or(400)
+    }
+
+    fn is_italic(&self) -> bool {
+        self.selected_match.is_italic
+    }
+
+    fn matched_name(&self) -> &str {
+        &self.selected_match.matched_name
+    }
+
+    fn set_quality_and_warning(&mut self, quality: StyleMatchQuality, warning: Option<String>) {
+        self.quality = quality;
+        self.style_warning = warning;
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolveReport {
     pub matched: Vec<ResolvedFont>,
     pub missing: Vec<String>,
     pub unique_font_paths: Vec<PathBuf>,
     pub duplicate_conflicts: Vec<DuplicateFontConflict>,
-    pub style_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +123,7 @@ struct CandidateFaceEntry {
     font_match: FontMatch,
     primary_family_norm: String,
     is_family_match: bool,
+    is_gdi_family_match: bool,
     has_cjk_name: bool,
 }
 
@@ -206,43 +233,9 @@ impl IndexQuerySession {
     }
 
     pub fn match_spec(&self, req: &FontSpecRequest) -> Result<Option<SpecMatchResult>> {
-        let direct = self.match_spec_exact_name(&req.font_name, req)?;
-        if direct
-            .as_ref()
-            .is_some_and(|res| res.quality == StyleMatchQuality::ExactFace)
-        {
-            return Ok(direct);
-        }
-
-        // ListAssFonts style-suffix redirect (e.g. "Family" + \b1 -> "Family Bold")
-        if let Some(suffix) = style_redirect_suffix(req.weight, req.is_italic) {
-            let suffixed = format!("{}{suffix}", req.font_name);
-            let redirected_req = FontSpecRequest {
-                font_name: req.font_name.clone(),
-                weight: WeightRequest::Regular,
-                is_italic: false,
-            };
-            if let Some(mut redirected) = self.match_spec_exact_name(&suffixed, &redirected_req)? {
-                redirected.requested = req.clone();
-                redirected.quality = StyleMatchQuality::ExactFace;
-                redirected.style_warning = None;
-                return Ok(Some(redirected));
-            }
-        }
-
-        if direct.is_some() {
-            return Ok(direct);
-        }
-
-        // Fallback for explicit " Regular" anti-pattern (e.g. "Noto Sans CJK SC Regular" -> "Noto Sans CJK SC")
-        if let Some(stripped) = strip_explicit_regular_suffix(&req.font_name)
-            && let Some(mut fallback) = self.match_spec_exact_name(stripped, req)?
-        {
-            fallback.requested = req.clone();
-            return Ok(Some(fallback));
-        }
-
-        Ok(None)
+        resolve_spec_with_fallbacks(req, |lookup_name, r| {
+            self.match_spec_exact_name(lookup_name, r)
+        })
     }
 
     fn load_forward_record(&self, relative_path: &str) -> Result<Rc<FontFileIndexRecord>> {
@@ -286,9 +279,8 @@ impl IndexQuerySession {
                 entry.font_match.face_index,
             );
             if let Some(&idx) = face_index_map.get(&key) {
-                if entry.is_family_match {
-                    face_entries[idx].is_family_match = true;
-                }
+                face_entries[idx].is_family_match |= entry.is_family_match;
+                face_entries[idx].is_gdi_family_match |= entry.is_gdi_family_match;
             } else {
                 let idx = face_entries.len();
                 face_index_map.insert(key, idx);
@@ -303,7 +295,9 @@ impl IndexQuerySession {
             .map(|(idx, entry)| StyleCandidate {
                 index: idx,
                 is_family_match: entry.is_family_match,
+                is_gdi_family_match: entry.is_gdi_family_match,
                 weight_class: entry.font_match.weight_class.unwrap_or(400),
+                width_class: entry.font_match.width_class,
                 is_bold: entry.font_match.is_bold,
                 is_italic: entry.font_match.is_italic,
                 num_glyphs: entry.font_match.num_glyphs,
@@ -332,26 +326,13 @@ impl IndexQuerySession {
 
         let duplicate_conflict = build_duplicate_conflict(&req.font_name, &competing);
 
-        let style_warning = if outcome.faux_bold_ineffective {
-            Some(format!(
-                "Font '{}' uses \\b1 on single heavy face '{}' (weight {}), which cannot synthesize faux bold",
-                req.font_name,
-                winner.matched_name,
-                winner.weight_class.unwrap_or(400)
-            ))
-        } else if outcome.quality == StyleMatchQuality::ClosestFallback {
-            Some(format!(
-                "Font '{}' requested ({}, italic={}) had no exact style match; fell back to '{}' (weight {}, italic={})",
-                req.font_name,
-                req.weight.label(),
-                req.is_italic,
-                winner.matched_name,
-                winner.weight_class.unwrap_or(400),
-                winner.is_italic
-            ))
-        } else {
-            None
-        };
+        let style_warning = format_style_fallback_warning(
+            req,
+            &outcome,
+            &winner.matched_name,
+            winner.weight_class.unwrap_or(400),
+            winner.is_italic,
+        );
 
         Ok(Some(SpecMatchResult {
             requested: req.clone(),
@@ -363,12 +344,13 @@ impl IndexQuerySession {
     }
 
     fn count_total_family_faces(&self, entries: &[CandidateFaceEntry]) -> Result<usize> {
-        let mut distinct = HashSet::<(u16, bool)>::new();
+        let mut distinct = HashSet::<(u16, bool, u16)>::new();
         let mut family_norms = HashSet::<String>::new();
         for entry in entries {
             distinct.insert((
                 entry.font_match.weight_class.unwrap_or(400),
                 entry.font_match.is_italic,
+                entry.font_match.width_class,
             ));
             if !entry.primary_family_norm.is_empty() {
                 family_norms.insert(entry.primary_family_norm.clone());
@@ -381,6 +363,7 @@ impl IndexQuerySession {
                     distinct.insert((
                         fe.font_match.weight_class.unwrap_or(400),
                         fe.font_match.is_italic,
+                        fe.font_match.width_class,
                     ));
                 }
             }
@@ -442,6 +425,9 @@ impl IndexQuerySession {
 
                 let face_meta = face_map.get(&name.face_index).copied();
                 let weight_class = face_meta.map(|f| f.weight_class);
+                let width_class = face_meta
+                    .map(|f| f.width_class)
+                    .unwrap_or(NORMAL_WIDTH_CLASS);
                 let is_bold = face_meta
                     .map(|f| f.is_bold)
                     .unwrap_or_else(|| weight_class.unwrap_or(400) >= 700);
@@ -467,6 +453,7 @@ impl IndexQuerySession {
                         canonical_path: font_path,
                         face_index: name.face_index,
                         weight_class,
+                        width_class,
                         is_bold,
                         is_italic,
                         num_glyphs,
@@ -475,6 +462,7 @@ impl IndexQuerySession {
                     },
                     primary_family_norm,
                     is_family_match: is_family_name_id(name.name_id),
+                    is_gdi_family_match: is_gdi_family_name_id(name.name_id),
                     has_cjk_name,
                 });
             }
@@ -482,26 +470,6 @@ impl IndexQuerySession {
 
         Ok(entries)
     }
-}
-
-fn style_redirect_suffix(weight_req: WeightRequest, italic_req: bool) -> Option<&'static str> {
-    let bold = weight_req.is_bold_flag();
-    match (bold, italic_req) {
-        (true, true) => Some(" Bold Italic"),
-        (true, false) => Some(" Bold"),
-        (false, true) => Some(" Italic"),
-        (false, false) => None,
-    }
-}
-
-fn strip_explicit_regular_suffix(name: &str) -> Option<&str> {
-    let trimmed = name.trim();
-    let prefix_len = trimmed.len().checked_sub(" Regular".len())?;
-    let suffix = trimmed.get(prefix_len..)?;
-    suffix
-        .eq_ignore_ascii_case(" Regular")
-        .then(|| trimmed[..prefix_len].trim_end())
-        .filter(|base| !base.is_empty())
 }
 
 fn sort_by_version_and_mtime(matches: &mut [FontMatch]) {
@@ -609,7 +577,6 @@ mod tests {
             let mut matched_by_name: BTreeMap<String, Vec<FontMatch>> = BTreeMap::new();
             let mut missing_seen = HashSet::<String>::new();
             let mut seen_conflicts = HashSet::<(String, String)>::new();
-            let mut seen_style_warnings = HashSet::<String>::new();
 
             for req in requests {
                 match self.match_spec(req)? {
@@ -622,11 +589,6 @@ mod tests {
                             if seen_conflicts.insert(key) {
                                 report.duplicate_conflicts.push(conflict);
                             }
-                        }
-                        if let Some(warning) = result.style_warning
-                            && seen_style_warnings.insert(warning.clone())
-                        {
-                            report.style_warnings.push(warning);
                         }
                         matched_by_name
                             .entry(req.font_name.clone())
@@ -701,6 +663,7 @@ mod tests {
                     face_index: 0,
                     primary_family_norm: "spaced family".to_owned(),
                     weight_class: 400,
+                    width_class: 5,
                     is_bold: false,
                     is_italic: false,
                     num_glyphs: 100,
@@ -749,6 +712,7 @@ mod tests {
                     face_index: 0,
                     primary_family_norm: "dup sans".to_owned(),
                     weight_class: 400,
+                    width_class: 5,
                     is_bold: false,
                     is_italic: false,
                     num_glyphs: 500,
@@ -773,6 +737,7 @@ mod tests {
                     face_index: 0,
                     primary_family_norm: "dup sans".to_owned(),
                     weight_class: 400,
+                    width_class: 5,
                     is_bold: false,
                     is_italic: false,
                     num_glyphs: 500,

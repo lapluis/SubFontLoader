@@ -9,32 +9,47 @@ use walkdir::WalkDir;
 
 use crate::archive::{self, ArchiveExtraction};
 
-pub fn discover_fonts_lossy(root: &Path, recursive: bool) -> (Vec<PathBuf>, Vec<String>) {
+#[derive(Debug, Default)]
+pub struct FontDiscovery {
+    pub paths: Vec<PathBuf>,
+    pub inaccessible_dirs: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+pub fn discover_fonts_detailed(root: &Path, recursive: bool) -> FontDiscovery {
     let walker = if recursive {
         WalkDir::new(root)
     } else {
         WalkDir::new(root).max_depth(1)
     };
 
-    let mut fonts = Vec::new();
-    let mut warnings = Vec::new();
+    let mut discovery = FontDiscovery::default();
 
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                warnings.push(format!("failed to scan {}: {error}", root.display()));
+                let failed_path = error.path().unwrap_or(root).to_path_buf();
+                discovery
+                    .warnings
+                    .push(format!("failed to scan {}: {error}", failed_path.display()));
+                discovery.inaccessible_dirs.push(failed_path);
                 continue;
             }
         };
 
         if entry.file_type().is_file() && is_supported_font(entry.path()) {
-            fonts.push(entry.path().to_path_buf());
+            discovery.paths.push(entry.path().to_path_buf());
         }
     }
 
-    fonts.sort();
-    (fonts, warnings)
+    discovery.paths.sort();
+    discovery
+}
+
+pub fn discover_fonts_lossy(root: &Path, recursive: bool) -> (Vec<PathBuf>, Vec<String>) {
+    let discovery = discover_fonts_detailed(root, recursive);
+    (discovery.paths, discovery.warnings)
 }
 
 pub fn is_supported_font(path: &Path) -> bool {
@@ -201,16 +216,24 @@ where
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| input.display().to_string());
-                let extraction = archive::extract_to_temp(input)
-                    .with_context(|| format!("failed to extract archive {}", input.display()))?;
-                discover_collation_files_in_dir(
-                    extraction.root(),
-                    Some(&archive_label),
-                    &mut subtitles,
-                    &mut fonts_by_path,
-                    &mut warnings,
-                );
-                extractions.push(extraction);
+                match archive::extract_to_temp(input) {
+                    Ok(extraction) => {
+                        discover_collation_files_in_dir(
+                            extraction.root(),
+                            Some(&archive_label),
+                            &mut subtitles,
+                            &mut fonts_by_path,
+                            &mut warnings,
+                        );
+                        extractions.push(extraction);
+                    }
+                    Err(error) => {
+                        warnings.push(format!(
+                            "failed to extract archive {}: {error:#}",
+                            input.display()
+                        ));
+                    }
+                }
             } else {
                 warnings.push(format!("unsupported input ignored: {}", input.display()));
             }
@@ -257,7 +280,8 @@ fn discover_collation_files_in_dir(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                warnings.push(format!("failed to scan {}: {error}", root.display()));
+                let failed_path = error.path().unwrap_or(root);
+                warnings.push(format!("failed to scan {}: {error}", failed_path.display()));
                 continue;
             }
         };
@@ -322,11 +346,23 @@ where
             if is_supported_subtitle(input) {
                 subtitles.insert(input.to_path_buf());
             } else if extract_archives && archive::is_supported_archive(input) {
-                let extraction = archive::extract_to_temp(input).with_context(|| {
-                    format!("failed to extract subtitle archive {}", input.display())
-                })?;
-                discover_subtitles_in_dir(extraction.root(), recursive, &mut subtitles)?;
-                extractions.push(extraction);
+                match archive::extract_to_temp(input) {
+                    Ok(extraction) => {
+                        discover_subtitles_in_dir(
+                            extraction.root(),
+                            recursive,
+                            &mut subtitles,
+                            &mut warnings,
+                        );
+                        extractions.push(extraction);
+                    }
+                    Err(error) => {
+                        warnings.push(format!(
+                            "failed to extract subtitle archive {}: {error:#}",
+                            input.display()
+                        ));
+                    }
+                }
             } else {
                 warnings.push(format!(
                     "unsupported subtitle input ignored: {}",
@@ -337,7 +373,7 @@ where
         }
 
         if input.is_dir() {
-            discover_subtitles_in_dir(input, recursive, &mut subtitles)?;
+            discover_subtitles_in_dir(input, recursive, &mut subtitles, &mut warnings);
         } else {
             warnings.push(format!(
                 "subtitle input is not a file or directory: {}",
@@ -372,7 +408,8 @@ fn discover_subtitles_in_dir(
     root: &Path,
     recursive: bool,
     subtitles: &mut BTreeSet<PathBuf>,
-) -> Result<()> {
+    warnings: &mut Vec<String>,
+) {
     let walker = if recursive {
         WalkDir::new(root)
     } else {
@@ -380,14 +417,19 @@ fn discover_subtitles_in_dir(
     };
 
     for entry in walker {
-        let entry = entry.with_context(|| format!("failed to scan {}", root.display()))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let failed_path = error.path().unwrap_or(root);
+                warnings.push(format!("failed to scan {}: {error}", failed_path.display()));
+                continue;
+            }
+        };
 
         if entry.file_type().is_file() && is_supported_subtitle(entry.path()) {
             subtitles.insert(entry.path().to_path_buf());
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -569,6 +611,26 @@ mod tests {
                 .iter()
                 .any(|f| f.display_path == "pack.zip/fonts/PackFont.ttc")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_preparation_continues_when_one_archive_is_corrupt() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let valid_sub = temp_dir.path().join("ep01.ass");
+        let corrupt_zip = temp_dir.path().join("corrupt.zip");
+        fs::write(&valid_sub, b"[Events]\n")?;
+        fs::write(&corrupt_zip, b"not a valid zip")?;
+
+        let sub_prepared = prepare_subtitle_inputs([&valid_sub, &corrupt_zip])?;
+        assert_eq!(sub_prepared.paths, vec![valid_sub.clone()]);
+        assert_eq!(sub_prepared.warnings.len(), 1);
+        assert!(sub_prepared.warnings[0].contains("failed to extract subtitle archive"));
+
+        let col_prepared = prepare_collation_inputs([&valid_sub, &corrupt_zip])?;
+        assert_eq!(col_prepared.subtitles, vec![valid_sub]);
+        assert_eq!(col_prepared.warnings.len(), 1);
+        assert!(col_prepared.warnings[0].contains("failed to extract archive"));
         Ok(())
     }
 }

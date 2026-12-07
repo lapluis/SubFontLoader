@@ -93,11 +93,16 @@ fn read_registry_hive(
         if reg_type != co::REG::SZ && reg_type != co::REG::EXPAND_SZ {
             continue;
         }
-        let Ok(reg_val) = hkey.RegGetValue(None, Some(&val_name), co::RRF::RT_REG_SZ) else {
+        let Ok(reg_val) = hkey.RegGetValue(
+            None,
+            Some(&val_name),
+            co::RRF::RT_REG_SZ | co::RRF::RT_REG_EXPAND_SZ,
+        ) else {
             continue;
         };
-        let w::RegistryValue::Sz(raw_path) = reg_val else {
-            continue;
+        let raw_path = match reg_val {
+            w::RegistryValue::Sz(s) | w::RegistryValue::ExpandSz(s) => s,
+            _ => continue,
         };
         let trimmed = raw_path.trim_matches('\0').trim();
         if trimmed.is_empty() {

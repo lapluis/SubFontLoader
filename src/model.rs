@@ -42,7 +42,11 @@ pub struct FontSpecRequest {
 }
 
 pub fn normalize_font_name(name: &str) -> String {
-    let normalized = name.trim().nfkc().collect::<String>();
+    let normalized = name
+        .chars()
+        .filter(|&ch| ch != '\0')
+        .nfkc()
+        .collect::<String>();
     let mut collapsed = String::new();
     let mut last_was_space = false;
 
@@ -65,4 +69,15 @@ pub fn normalize_font_name(name: &str) -> String {
         .trim_start()
         .trim()
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_font_name;
+
+    #[test]
+    fn normalize_font_name_strips_embedded_nuls_and_fullwidth_at_prefix() {
+        assert_eq!(normalize_font_name(" \0＠Ｆoo\0  Bar\0 "), "foo bar");
+        assert_eq!(normalize_font_name("@\0SimHei\0"), "simhei");
+    }
 }
