@@ -39,6 +39,9 @@ windows-sys = { version = "0.61.2", default-features = false, features = ["Win32
 winsafe = { version = "0.0.27", features = ["advapi", "comctl", "gui", "ole", "shell", "user"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [profile.production]
 inherits = "release"
 opt-level = 3
