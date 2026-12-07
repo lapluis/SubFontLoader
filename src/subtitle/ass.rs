@@ -7,6 +7,9 @@ pub struct AssDocument {
     pub wrap_style: u8,
     pub subset_comments: Vec<(usize, String)>,
     pub embedded_items: Vec<(usize, String)>,
+    pub has_script_info_section: bool,
+    pub has_v4_plus_styles_section: bool,
+    pub has_events_section: bool,
     pub has_embedded_fonts_section: bool,
     pub has_embedded_graphics_section: bool,
     pub extra_sections: Vec<(usize, String)>,
@@ -75,7 +78,13 @@ pub fn parse_ass(text: &str) -> AssDocument {
 
         if let Some((next_section, raw_section_name)) = parse_section(trimmed) {
             section = next_section;
-            if !is_core_ass_section(raw_section_name) {
+            if raw_section_name.eq_ignore_ascii_case("Script Info") {
+                document.has_script_info_section = true;
+            } else if raw_section_name.eq_ignore_ascii_case("V4+ Styles") {
+                document.has_v4_plus_styles_section = true;
+            } else if raw_section_name.eq_ignore_ascii_case("Events") {
+                document.has_events_section = true;
+            } else {
                 document
                     .extra_sections
                     .push((line_no, raw_section_name.to_owned()));
@@ -177,12 +186,6 @@ pub fn parse_ass(text: &str) -> AssDocument {
     }
 
     document
-}
-
-fn is_core_ass_section(section: &str) -> bool {
-    section.eq_ignore_ascii_case("Script Info")
-        || section.eq_ignore_ascii_case("V4+ Styles")
-        || section.eq_ignore_ascii_case("Events")
 }
 
 fn parse_section(line: &str) -> Option<(Section, &str)> {
@@ -546,6 +549,9 @@ mod tests {
             "Data: 1,a,b\n",
         ));
 
+        assert!(doc.has_script_info_section);
+        assert!(doc.has_v4_plus_styles_section);
+        assert!(doc.has_events_section);
         assert_eq!(
             doc.extra_sections,
             vec![
@@ -553,5 +559,20 @@ mod tests {
                 (11, "Aegisub Extradata".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn tracks_missing_core_ass_sections() {
+        let doc = parse_ass(concat!(
+            "Title: Missing Script Info Header\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default, Arial\n",
+        ));
+
+        assert!(!doc.has_script_info_section);
+        assert!(doc.has_v4_plus_styles_section);
+        assert!(!doc.has_events_section);
+        assert!(doc.extra_sections.is_empty());
     }
 }

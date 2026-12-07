@@ -93,7 +93,7 @@ where
         &prepared.subtitles,
         SubtitleAnalyzeOptions {
             skip_zero_duration: options.skip_zero_duration_lines,
-            warn_extra_sections: true,
+            check_ass_sections: true,
         },
     )?;
 
@@ -790,6 +790,41 @@ mod tests {
         assert_eq!(extra_warnings[1].status, "Extra Section");
         assert_eq!(extra_warnings[1].item, "[Aegisub Extradata]");
         assert!(extra_warnings[1].location.ends_with("#11"));
+        assert!(
+            !outcome
+                .check_warnings
+                .iter()
+                .any(|w| w.kind == CheckWarningKind::MissingSection)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn collate_warns_when_core_ass_sections_are_missing() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let sub_path = temp_dir.path().join("missing_script_info.ass");
+        fs::write(
+            &sub_path,
+            concat!(
+                "Title: Missing Script Info\n",
+                "[V4+ Styles]\n",
+                "Format: Name, Fontname\n",
+                "Style: Default,Arial\n",
+                "[Events]\n",
+                "Format: Start, End, Style, Text\n",
+                "Dialogue: 0:00:01.00,0:00:02.00,Default,Hi\n",
+            ),
+        )?;
+
+        let outcome = collate_subtitles_and_fonts(&[sub_path], CollationOptions::default())?;
+        let missing_warnings: Vec<_> = outcome
+            .check_warnings
+            .iter()
+            .filter(|w| w.kind == CheckWarningKind::MissingSection)
+            .collect();
+        assert_eq!(missing_warnings.len(), 1);
+        assert_eq!(missing_warnings[0].status, "Missing Section");
+        assert_eq!(missing_warnings[0].item, "[Script Info]");
         Ok(())
     }
 }

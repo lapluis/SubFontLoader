@@ -18,6 +18,7 @@ Both **SubFontLoader** and **SubFontChecker** run the same subtitle parsing, sty
 | `ASS Syntax` | `AssSyntax` | Malformed section/format lines, invalid `Bold`/`Italic`/`Encoding`/`\fe`, or bare `@` in font names | Always enabled |
 | `Tag Residue` | `TagResidue` | SRT/HTML tag residue (`<b>`, `<i>`, ` face=`) or non-ASCII characters inside `{...}` override blocks | Always enabled |
 | `Font Subset` / `Embedded Fonts` | `SubsetOrEmbedded` | `; Font Subset:` comments in `[Script Info]` or an embedded `[Fonts]` section | Always enabled |
+| `Missing Section` | `MissingSection` | Subtitle is missing one or more core ASS sections (`[Script Info]`, `[V4+ Styles]`, `[Events]`) | `SubFontChecker` only |
 | `Extra Section` | `ExtraSection` | Subtitle contains any section outside `[Script Info]`, `[V4+ Styles]`, and `[Events]` (e.g. `[Aegisub Project Garbage]`, `[Aegisub Extradata]`, `[V4 Styles]`, `[Fonts]`, `[Graphics]`) | `SubFontChecker` only |
 | `Input / Index` | `InputOrIndex` | Unreadable paths, archive extraction issues, or font-scan warnings | Always enabled |
 
@@ -67,9 +68,10 @@ Subtitle font usage is determined by a lazy inline state machine over `[Events]`
 - **`Font Subset`**: `; Font Subset:` mapping comments in `[Script Info]`, indicating the script was previously subsetted.
 - **`Embedded Fonts`**: presence of a `[Fonts]` section (listing embedded font/file names when present), warning that external library lookup may not match embedded font names.
 
-### `Extra Section` (`SubFontChecker` only)
+### `Missing Section` & `Extra Section` (`SubFontChecker` only)
 
-- Flags any `[...]` section header outside the three core ASS sections: `[Script Info]`, `[V4+ Styles]`, and `[Events]` (case-insensitive), such as `[Aegisub Project Garbage]`, `[Aegisub Extradata]`, `[V4 Styles]`, `[Fonts]`, or `[Graphics]`.
+- **`Missing Section`**: flags when a subtitle file omits any of the three core ASS sections: `[Script Info]`, `[V4+ Styles]`, or `[Events]` (case-insensitive).
+- **`Extra Section`**: flags any `[...]` section header outside the three core ASS sections (case-insensitive), such as `[Aegisub Project Garbage]`, `[Aegisub Extradata]`, `[V4 Styles]`, `[Fonts]`, or `[Graphics]`.
 
 ---
 

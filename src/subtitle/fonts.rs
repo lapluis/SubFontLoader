@@ -17,14 +17,14 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubtitleAnalyzeOptions {
     pub skip_zero_duration: bool,
-    pub warn_extra_sections: bool,
+    pub check_ass_sections: bool,
 }
 
 impl Default for SubtitleAnalyzeOptions {
     fn default() -> Self {
         Self {
             skip_zero_duration: true,
-            warn_extra_sections: false,
+            check_ass_sections: false,
         }
     }
 }
@@ -141,7 +141,22 @@ pub fn analyze_ass_text_with_options(
         });
     }
 
-    if options.warn_extra_sections {
+    if options.check_ass_sections {
+        for (present, section_name) in [
+            (document.has_script_info_section, "[Script Info]"),
+            (document.has_v4_plus_styles_section, "[V4+ Styles]"),
+            (document.has_events_section, "[Events]"),
+        ] {
+            if !present {
+                usage.warnings.push(SubtitleWarning {
+                    kind: SubtitleWarningKind::MissingSection,
+                    line: None,
+                    item: section_name.to_owned(),
+                    message: format!("Subtitle is missing required {section_name} section"),
+                });
+            }
+        }
+
         for (line, section_name) in &document.extra_sections {
             let display_section = format!("[{section_name}]");
             usage.warnings.push(SubtitleWarning {
@@ -1284,7 +1299,7 @@ mod tests {
             script,
             SubtitleAnalyzeOptions {
                 skip_zero_duration: true,
-                warn_extra_sections: true,
+                check_ass_sections: true,
             },
         );
         let extra_warnings: Vec<_> = checked_usage
@@ -1297,5 +1312,48 @@ mod tests {
         assert_eq!(extra_warnings[0].item, "[Aegisub Project Garbage]");
         assert_eq!(extra_warnings[1].line, Some(11));
         assert_eq!(extra_warnings[1].item, "[Aegisub Extradata]");
+        assert!(
+            !checked_usage
+                .warnings
+                .iter()
+                .any(|w| w.kind == SubtitleWarningKind::MissingSection)
+        );
+    }
+
+    #[test]
+    fn warns_missing_core_sections_only_when_enabled() {
+        let script = concat!(
+            "Title: Missing Script Info\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,Arial\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Default,Hello\n",
+        );
+
+        let default_usage = analyze_ass_text(script);
+        assert!(
+            !default_usage
+                .warnings
+                .iter()
+                .any(|w| w.kind == SubtitleWarningKind::MissingSection)
+        );
+
+        let checked_usage = analyze_ass_text_with_options(
+            script,
+            SubtitleAnalyzeOptions {
+                skip_zero_duration: true,
+                check_ass_sections: true,
+            },
+        );
+        let missing_warnings: Vec<_> = checked_usage
+            .warnings
+            .iter()
+            .filter(|w| w.kind == SubtitleWarningKind::MissingSection)
+            .collect();
+        assert_eq!(missing_warnings.len(), 1);
+        assert_eq!(missing_warnings[0].line, None);
+        assert_eq!(missing_warnings[0].item, "[Script Info]");
     }
 }
