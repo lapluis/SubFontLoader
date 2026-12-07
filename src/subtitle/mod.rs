@@ -11,5 +11,3 @@ pub use fonts::{
     analyze_ass_text_with_options, analyze_subtitle_font_report_with_options,
     analyze_subtitle_fonts_with_options,
 };
-#[cfg(test)]
-pub use fonts::{analyze_ass_text, analyze_subtitle_font_report};

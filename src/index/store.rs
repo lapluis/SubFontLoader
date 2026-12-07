@@ -179,16 +179,6 @@ impl FontIndex {
         Ok(summary)
     }
 
-    #[cfg(test)]
-    pub fn rebuild_root(
-        &mut self,
-        root: &Path,
-        font_paths: &[PathBuf],
-        scan_warnings: &[String],
-    ) -> Result<ScanSummary> {
-        self.rebuild_root_with_progress(root, font_paths, scan_warnings, |_| {})
-    }
-
     pub fn rebuild_root_with_progress<F>(
         &mut self,
         root: &Path,
@@ -223,16 +213,6 @@ impl FontIndex {
             self.scan_root_with_cancel(root, font_paths, scan_warnings, on_progress, cancel)?;
         self.set_active_font_root(&summary.root)?;
         Ok(summary)
-    }
-
-    #[cfg(test)]
-    pub fn update_bound_root(
-        &mut self,
-        root: &Path,
-        font_paths: &[PathBuf],
-        scan_warnings: &[String],
-    ) -> Result<ScanSummary> {
-        self.update_bound_root_with_progress(root, font_paths, scan_warnings, |_| {})
     }
 
     pub fn update_bound_root_with_progress<F>(
@@ -653,31 +633,6 @@ impl FontIndex {
         let _ = self.db.compact();
         Ok(())
     }
-
-    #[cfg(test)]
-    fn read_forward_records(&self) -> Result<BTreeMap<String, FontFileIndexRecord>> {
-        let read_txn = self
-            .db
-            .begin_read()
-            .context("failed to start redb font index read transaction")?;
-        let forward_table = read_txn
-            .open_table(FORWARD_INDEX_TABLE)
-            .context("failed to open redb font index forward table")?;
-        let mut records = BTreeMap::new();
-
-        for entry in forward_table
-            .iter()
-            .context("failed to iterate redb font index forward table")?
-        {
-            let (key, value) = entry.context("failed to read redb font index forward row")?;
-            let relative_path = key.value().to_owned();
-            let record = decode::<FontFileIndexRecord>(value.value())
-                .with_context(|| format!("failed to decode font index record {relative_path}"))?;
-            records.insert(relative_path, record);
-        }
-
-        Ok(records)
-    }
 }
 
 pub fn inspect_existing_index(db_path: &Path, root: &Path) -> Result<FontIndexInspection> {
@@ -1058,6 +1013,42 @@ mod tests {
 
     use super::*;
     use crate::index::schema::FontNameRecord;
+
+    impl FontIndex {
+        fn update_bound_root(
+            &mut self,
+            root: &Path,
+            font_paths: &[PathBuf],
+            scan_warnings: &[String],
+        ) -> Result<ScanSummary> {
+            self.update_bound_root_with_progress(root, font_paths, scan_warnings, |_| {})
+        }
+
+        fn read_forward_records(&self) -> Result<BTreeMap<String, FontFileIndexRecord>> {
+            let read_txn = self
+                .db
+                .begin_read()
+                .context("failed to start redb font index read transaction")?;
+            let forward_table = read_txn
+                .open_table(FORWARD_INDEX_TABLE)
+                .context("failed to open redb font index forward table")?;
+            let mut records = BTreeMap::new();
+
+            for entry in forward_table
+                .iter()
+                .context("failed to iterate redb font index forward table")?
+            {
+                let (key, value) = entry.context("failed to read redb font index forward row")?;
+                let relative_path = key.value().to_owned();
+                let record = decode::<FontFileIndexRecord>(value.value()).with_context(|| {
+                    format!("failed to decode font index record {relative_path}")
+                })?;
+                records.insert(relative_path, record);
+            }
+
+            Ok(records)
+        }
+    }
 
     fn sample_name(value: &str) -> FontNameRecord {
         FontNameRecord {

@@ -1,3 +1,5 @@
+use std::{collections::HashMap, sync::OnceLock};
+
 use crate::model::normalize_font_name;
 
 use super::diagnostics::{SubtitleWarning, SubtitleWarningKind};
@@ -303,8 +305,7 @@ pub fn evaluate_font_compatibility(
     }
 
     // 1. Suffix anti-patterns (ListAssFonts codes -4, -1, -2, -3)
-    if is_illegal_explicit_regular(name) {
-        let suggested = name[..name.len() - " Regular".len()].trim_end();
+    if let Some(suggested) = illegal_explicit_regular_base(name) {
         warnings.push(SubtitleWarning {
             kind: SubtitleWarningKind::FontSuffixAntiPattern,
             line: Some(ctx.first_line),
@@ -424,7 +425,8 @@ pub fn evaluate_font_compatibility(
                 ctx,
                 "Vertical (@) layout with '冬青' font may fail in GDI",
             ));
-        } else if (name.contains('体') || contains_ci_ascii(name, "GB")) && ctx.encoding == 136 {
+        }
+        if (name.contains('体') || contains_ci_ascii(name, "GB")) && ctx.encoding == 136 {
             warnings.push(compat_warning(
                 ctx,
                 "Simplified '冬青' font name used with Traditional Big5 Encoding=136",
@@ -453,11 +455,21 @@ pub fn evaluate_font_compatibility(
     warnings
 }
 
-pub fn is_illegal_explicit_regular(font_name: &str) -> bool {
-    let norm = normalize_font_name(font_name);
-    ILLEGAL_EXPLICIT_REGULAR_FONTS
-        .iter()
-        .any(|candidate| normalize_font_name(candidate) == norm)
+fn illegal_explicit_regular_base(font_name: &str) -> Option<&'static str> {
+    static EXPLICIT_REGULAR_BASES: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+    let map = EXPLICIT_REGULAR_BASES.get_or_init(|| {
+        ILLEGAL_EXPLICIT_REGULAR_FONTS
+            .iter()
+            .map(|&entry| {
+                let base = entry
+                    .strip_suffix(" Regular")
+                    .expect("ILLEGAL_EXPLICIT_REGULAR_FONTS entry must end with ' Regular'")
+                    .trim_end();
+                (normalize_font_name(entry), base)
+            })
+            .collect()
+    });
+    map.get(&normalize_font_name(font_name)).copied()
 }
 
 pub fn check_hardcoded_style_suffix(
@@ -657,5 +669,50 @@ mod tests {
             first_line: 15,
         };
         assert_eq!(evaluate_font_compatibility(&df_inline_p, None).len(), 1);
+
+        let dongqing_both = FontUsageContext {
+            font_name: "冬青黑体简体中文".to_owned(),
+            is_vertical: true,
+            encoding: 136,
+            is_from_style_or_reset: true,
+            first_line: 20,
+        };
+        assert_eq!(evaluate_font_compatibility(&dongqing_both, None).len(), 2);
+    }
+
+    #[test]
+    fn fullwidth_explicit_regular_names_do_not_panic_and_return_canonical_base() {
+        for raw_name in [
+            "思源黑体\u{3000}Regular",
+            "Noto Sans CJK SC Ｒｅｇｕｌａｒ",
+            "Ｓｏｕｒｃｅ Ｈａｎ Ｓａｎｓ Ｒｅｇｕｌａｒ",
+        ] {
+            let ctx = FontUsageContext {
+                font_name: raw_name.to_owned(),
+                is_vertical: false,
+                encoding: 1,
+                is_from_style_or_reset: true,
+                first_line: 1,
+            };
+            let warnings = evaluate_font_compatibility(&ctx, None);
+            let suffix_warnings: Vec<_> = warnings
+                .iter()
+                .filter(|w| w.kind == SubtitleWarningKind::FontSuffixAntiPattern)
+                .collect();
+            assert_eq!(suffix_warnings.len(), 1);
+            assert!(
+                suffix_warnings[0]
+                    .message
+                    .contains("use '思源黑体' instead")
+                    || suffix_warnings[0]
+                        .message
+                        .contains("use 'Noto Sans CJK SC' instead")
+                    || suffix_warnings[0]
+                        .message
+                        .contains("use 'Source Han Sans' instead"),
+                "unexpected suggestion: {}",
+                suffix_warnings[0].message
+            );
+        }
     }
 }

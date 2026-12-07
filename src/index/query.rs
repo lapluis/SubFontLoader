@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::collections::BTreeMap;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -18,8 +16,6 @@ use crate::{
     model::{FontSpecRequest, WeightRequest, normalize_font_name},
 };
 
-#[cfg(test)]
-use super::store::path_to_db_text;
 use super::{
     schema::{
         FORWARD_INDEX_TABLE, FontFaceIndexRecord, FontFileIndexRecord, REVERSE_INDEX_TABLE, decode,
@@ -162,11 +158,6 @@ impl FontIndex {
     pub fn match_spec(&self, req: &FontSpecRequest) -> Result<Option<SpecMatchResult>> {
         self.query_session()?.match_spec(req)
     }
-
-    #[cfg(test)]
-    pub fn resolve_font_specs(&self, requests: &[FontSpecRequest]) -> Result<ResolveReport> {
-        self.query_session()?.resolve_font_specs(requests)
-    }
 }
 
 impl IndexQuerySession {
@@ -252,61 +243,6 @@ impl IndexQuerySession {
         }
 
         Ok(None)
-    }
-
-    #[cfg(test)]
-    pub fn resolve_font_specs(&self, requests: &[FontSpecRequest]) -> Result<ResolveReport> {
-        let mut report = ResolveReport::default();
-        let mut matched_by_name: BTreeMap<String, Vec<FontMatch>> = BTreeMap::new();
-        let mut missing_seen = HashSet::<String>::new();
-        let mut seen_conflicts = HashSet::<(String, String)>::new();
-        let mut seen_style_warnings = HashSet::<String>::new();
-
-        for req in requests {
-            match self.match_spec(req)? {
-                Some(result) => {
-                    if let Some(conflict) = result.duplicate_conflict {
-                        let key = (
-                            req.font_name.to_lowercase(),
-                            conflict.selected_relative_path.clone(),
-                        );
-                        if seen_conflicts.insert(key) {
-                            report.duplicate_conflicts.push(conflict);
-                        }
-                    }
-                    if let Some(warning) = result.style_warning
-                        && seen_style_warnings.insert(warning.clone())
-                    {
-                        report.style_warnings.push(warning);
-                    }
-                    matched_by_name
-                        .entry(req.font_name.clone())
-                        .or_default()
-                        .push(result.selected_match);
-                }
-                None => {
-                    let lower = req.font_name.to_lowercase();
-                    if missing_seen.insert(lower) {
-                        report.missing.push(req.font_name.clone());
-                    }
-                }
-            }
-        }
-
-        for (requested_name, mut matches) in matched_by_name {
-            // If another spec of the same font_name already resolved, remove it from missing.
-            report
-                .missing
-                .retain(|m| !m.eq_ignore_ascii_case(&requested_name));
-            dedup_font_matches(&mut matches);
-            report.matched.push(ResolvedFont {
-                requested_name,
-                matches,
-            });
-        }
-
-        populate_unique_paths(&mut report);
-        Ok(report)
     }
 
     fn load_forward_record(&self, relative_path: &str) -> Result<Rc<FontFileIndexRecord>> {
@@ -546,11 +482,6 @@ impl IndexQuerySession {
 
         Ok(entries)
     }
-
-    #[cfg(test)]
-    fn cached_record_count(&self) -> usize {
-        self.record_cache.borrow().len()
-    }
 }
 
 fn style_redirect_suffix(weight_req: WeightRequest, italic_req: bool) -> Option<&'static str> {
@@ -621,32 +552,6 @@ fn build_duplicate_conflict(
     })
 }
 
-#[cfg(test)]
-fn dedup_font_matches(matches: &mut Vec<FontMatch>) {
-    sort_font_matches(matches);
-    matches.dedup_by(|a, b| {
-        a.relative_path == b.relative_path
-            && a.face_index == b.face_index
-            && a.matched_name == b.matched_name
-    });
-}
-
-#[cfg(test)]
-fn populate_unique_paths(report: &mut ResolveReport) {
-    let mut seen_paths = HashSet::new();
-    for resolved in &report.matched {
-        for font_match in &resolved.matches {
-            let key = path_to_db_text(&font_match.canonical_path).to_lowercase();
-            if seen_paths.insert(key) {
-                report
-                    .unique_font_paths
-                    .push(font_match.canonical_path.clone());
-            }
-        }
-    }
-    report.unique_font_paths.sort();
-}
-
 fn sort_font_matches(matches: &mut [FontMatch]) {
     matches.sort_by(|left, right| {
         left.relative_path
@@ -661,8 +566,15 @@ fn sort_font_matches(matches: &mut [FontMatch]) {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, fs};
+    use std::{
+        collections::{BTreeMap, HashSet},
+        fs,
+    };
 
+    use super::{
+        super::store::path_to_db_text, FontMatch, IndexQuerySession, ResolveReport, ResolvedFont,
+        sort_font_matches,
+    };
     use crate::{
         index::{
             canonicalize_font_root,
@@ -674,6 +586,101 @@ mod tests {
         },
         model::{FontSpecRequest, WeightRequest},
     };
+
+    impl FontIndex {
+        fn resolve_font_specs(
+            &self,
+            requests: &[FontSpecRequest],
+        ) -> anyhow::Result<ResolveReport> {
+            self.query_session()?.resolve_font_specs(requests)
+        }
+    }
+
+    impl IndexQuerySession {
+        fn cached_record_count(&self) -> usize {
+            self.record_cache.borrow().len()
+        }
+
+        fn resolve_font_specs(
+            &self,
+            requests: &[FontSpecRequest],
+        ) -> anyhow::Result<ResolveReport> {
+            let mut report = ResolveReport::default();
+            let mut matched_by_name: BTreeMap<String, Vec<FontMatch>> = BTreeMap::new();
+            let mut missing_seen = HashSet::<String>::new();
+            let mut seen_conflicts = HashSet::<(String, String)>::new();
+            let mut seen_style_warnings = HashSet::<String>::new();
+
+            for req in requests {
+                match self.match_spec(req)? {
+                    Some(result) => {
+                        if let Some(conflict) = result.duplicate_conflict {
+                            let key = (
+                                req.font_name.to_lowercase(),
+                                conflict.selected_relative_path.clone(),
+                            );
+                            if seen_conflicts.insert(key) {
+                                report.duplicate_conflicts.push(conflict);
+                            }
+                        }
+                        if let Some(warning) = result.style_warning
+                            && seen_style_warnings.insert(warning.clone())
+                        {
+                            report.style_warnings.push(warning);
+                        }
+                        matched_by_name
+                            .entry(req.font_name.clone())
+                            .or_default()
+                            .push(result.selected_match);
+                    }
+                    None => {
+                        let lower = req.font_name.to_lowercase();
+                        if missing_seen.insert(lower) {
+                            report.missing.push(req.font_name.clone());
+                        }
+                    }
+                }
+            }
+
+            for (requested_name, mut matches) in matched_by_name {
+                report
+                    .missing
+                    .retain(|m| !m.eq_ignore_ascii_case(&requested_name));
+                dedup_font_matches(&mut matches);
+                report.matched.push(ResolvedFont {
+                    requested_name,
+                    matches,
+                });
+            }
+
+            populate_unique_paths(&mut report);
+            Ok(report)
+        }
+    }
+
+    fn dedup_font_matches(matches: &mut Vec<FontMatch>) {
+        sort_font_matches(matches);
+        matches.dedup_by(|a, b| {
+            a.relative_path == b.relative_path
+                && a.face_index == b.face_index
+                && a.matched_name == b.matched_name
+        });
+    }
+
+    fn populate_unique_paths(report: &mut ResolveReport) {
+        let mut seen_paths = HashSet::new();
+        for resolved in &report.matched {
+            for font_match in &resolved.matches {
+                let key = path_to_db_text(&font_match.canonical_path).to_lowercase();
+                if seen_paths.insert(key) {
+                    report
+                        .unique_font_paths
+                        .push(font_match.canonical_path.clone());
+                }
+            }
+        }
+        report.unique_font_paths.sort();
+    }
 
     #[test]
     fn query_finds_font_paths_with_surrounding_spaces() -> anyhow::Result<()> {

@@ -99,19 +99,6 @@ impl WorkerProgress {
     }
 }
 
-#[cfg(test)]
-pub fn run_task(task: GuiTask) -> GuiEvent {
-    run_task_with_progress(task, |_| {})
-}
-
-#[cfg(test)]
-pub fn run_task_with_progress<F>(task: GuiTask, on_progress: F) -> GuiEvent
-where
-    F: FnMut(WorkerProgress),
-{
-    run_task_with_progress_and_cancel(task, on_progress, Arc::new(AtomicBool::new(false)))
-}
-
 pub fn run_task_with_progress_and_cancel<F>(
     task: GuiTask,
     on_progress: F,
@@ -269,6 +256,17 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use super::*;
+
+    fn run_task(task: GuiTask) -> GuiEvent {
+        run_task_with_progress(task, |_| {})
+    }
+
+    fn run_task_with_progress<F>(task: GuiTask, on_progress: F) -> GuiEvent
+    where
+        F: FnMut(WorkerProgress),
+    {
+        run_task_with_progress_and_cancel(task, on_progress, Arc::new(AtomicBool::new(false)))
+    }
 
     #[test]
     fn inspect_missing_index_does_not_create_database() -> Result<()> {

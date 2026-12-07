@@ -33,10 +33,26 @@ mod architecture_tests {
         }
     }
 
-    fn strip_cfg_test_tail(source: &str) -> &str {
-        source
-            .find("#[cfg(test)]")
-            .map_or(source, |idx| &source[..idx])
+    fn strip_cfg_test_tail<'a>(file: &Path, source: &'a str) -> &'a str {
+        let marker = "#[cfg(test)]";
+        let matches: Vec<_> = source.match_indices(marker).collect();
+        assert!(
+            matches.len() <= 1,
+            "{}: found {} `{marker}` markers; consolidate all test helpers into a single trailing `mod tests`",
+            file.display(),
+            matches.len()
+        );
+        if let Some(&(idx, _)) = matches.first() {
+            let after = source[idx + marker.len()..].trim_start();
+            assert!(
+                after.starts_with("mod tests"),
+                "{}: `{marker}` must directly precede a single trailing `mod tests` block",
+                file.display()
+            );
+            &source[..idx]
+        } else {
+            source
+        }
     }
 
     fn extract_crate_dep_roots(source: &str) -> BTreeSet<String> {
@@ -169,7 +185,7 @@ mod architecture_tests {
                 continue;
             };
             let source = fs::read_to_string(&file).expect("read rust source file");
-            let prod_source = strip_cfg_test_tail(&source);
+            let prod_source = strip_cfg_test_tail(&file, &source);
             let allowed_set: BTreeSet<&str> = allowed(&module).iter().copied().collect();
 
             for dep in extract_crate_dep_roots(prod_source) {

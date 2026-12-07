@@ -100,14 +100,6 @@ impl FontSession {
         Ok(summary)
     }
 
-    #[cfg(test)]
-    fn unload_each<F>(&mut self, remove: F) -> UnloadSummary
-    where
-        F: FnMut(&Path) -> Result<()>,
-    {
-        self.unload_each_with_progress(remove, |_, _| {})
-    }
-
     fn unload_each_with_progress<F, P>(
         &mut self,
         mut remove: F,
@@ -175,6 +167,15 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    impl FontSession {
+        fn unload_each<F>(&mut self, remove: F) -> UnloadSummary
+        where
+            F: FnMut(&Path) -> Result<()>,
+        {
+            self.unload_each_with_progress(remove, |_, _| {})
+        }
+    }
 
     fn session_with(paths: &[&str]) -> FontSession {
         FontSession {

@@ -256,7 +256,6 @@ where
         subtitles,
         SubtitleAnalyzeOptions {
             skip_zero_duration: options.skip_zero_duration_lines,
-            check_ass_sections: false,
         },
     )?;
 
@@ -724,7 +723,7 @@ mod tests {
         {
             let mut index = FontIndex::open(&db_path)?;
             let (font_paths, warnings) = scanner::discover_fonts_lossy(&font_root, true);
-            index.rebuild_root(&font_root, &font_paths, &warnings)?;
+            index.rebuild_root_with_progress(&font_root, &font_paths, &warnings, |_| {})?;
         }
 
         // Craft subtitle with subset comment, undefined style, CJK encoding warning, and PUA/unmapped char U+10FFFD

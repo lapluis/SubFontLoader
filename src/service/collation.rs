@@ -93,7 +93,6 @@ where
         &prepared.subtitles,
         SubtitleAnalyzeOptions {
             skip_zero_duration: options.skip_zero_duration_lines,
-            check_ass_sections: true,
         },
     )?;
 

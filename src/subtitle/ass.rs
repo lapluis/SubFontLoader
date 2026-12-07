@@ -6,12 +6,11 @@ use super::diagnostics::{SubtitleWarning, SubtitleWarningKind, is_valid_ass_enco
 pub struct AssDocument {
     pub wrap_style: u8,
     pub subset_comments: Vec<(usize, String)>,
-    pub embedded_items: Vec<(usize, String)>,
+    pub embedded_fonts: Vec<(usize, String)>,
     pub has_script_info_section: bool,
     pub has_v4_plus_styles_section: bool,
     pub has_events_section: bool,
     pub has_embedded_fonts_section: bool,
-    pub has_embedded_graphics_section: bool,
     pub extra_sections: Vec<(usize, String)>,
     pub styles: Vec<AssStyle>,
     pub dialogues: Vec<AssDialogue>,
@@ -63,10 +62,10 @@ struct EventFormat {
     start_index: Option<usize>,
     end_index: Option<usize>,
     style_index: usize,
-    text_index: usize,
 }
 
 pub fn parse_ass(text: &str) -> AssDocument {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut document = AssDocument::default();
     let mut section = Section::ScriptInfo;
     let mut style_format = None;
@@ -89,10 +88,8 @@ pub fn parse_ass(text: &str) -> AssDocument {
                     .extra_sections
                     .push((line_no, raw_section_name.to_owned()));
             }
-            match section {
-                Section::Fonts => document.has_embedded_fonts_section = true,
-                Section::Graphics => document.has_embedded_graphics_section = true,
-                _ => {}
+            if section == Section::Fonts {
+                document.has_embedded_fonts_section = true;
             }
             continue;
         }
@@ -114,23 +111,33 @@ pub fn parse_ass(text: &str) -> AssDocument {
                     document.wrap_style = ws;
                 }
             }
-            Section::Fonts | Section::Graphics => {
-                if let Some(rest) = strip_prefix_ci(trimmed, "fontname:")
-                    .or_else(|| strip_prefix_ci(trimmed, "filename:"))
-                {
+            Section::Fonts => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "fontname:") {
                     let item_name = rest.trim();
                     if item_name.is_empty() {
                         document.syntax_warnings.push(SubtitleWarning {
                             kind: SubtitleWarningKind::AssSyntax,
                             line: Some(line_no),
                             item: "Embedded Section".to_owned(),
-                            message: format!("Illegal empty fontname/filename: {trimmed}"),
+                            message: format!("Illegal empty fontname: {trimmed}"),
                         });
                     } else {
                         document
-                            .embedded_items
+                            .embedded_fonts
                             .push((line_no, item_name.to_owned()));
                     }
+                }
+            }
+            Section::Graphics => {
+                if let Some(rest) = strip_prefix_ci(trimmed, "filename:")
+                    && rest.trim().is_empty()
+                {
+                    document.syntax_warnings.push(SubtitleWarning {
+                        kind: SubtitleWarningKind::AssSyntax,
+                        line: Some(line_no),
+                        item: "Embedded Section".to_owned(),
+                        message: format!("Illegal empty filename: {trimmed}"),
+                    });
                 }
             }
             Section::Styles => {
@@ -159,7 +166,7 @@ pub fn parse_ass(text: &str) -> AssDocument {
             }
             Section::Events => {
                 if let Some(rest) = strip_prefix_ci(trimmed, "Format:") {
-                    event_format = parse_event_format(rest);
+                    event_format = parse_event_format(line_no, rest, &mut document.syntax_warnings);
                     continue;
                 }
 
@@ -228,19 +235,47 @@ fn parse_style_format(rest: &str) -> Option<StyleFormat> {
     })
 }
 
-fn parse_event_format(rest: &str) -> Option<EventFormat> {
+fn parse_event_format(
+    line_no: usize,
+    rest: &str,
+    warnings: &mut Vec<SubtitleWarning>,
+) -> Option<EventFormat> {
     let fields = parse_format_fields(rest);
     let start_index = find_field(&fields, "Start");
     let end_index = find_field(&fields, "End");
-    let style_index = find_field(&fields, "Style")?;
-    let text_index = find_field(&fields, "Text")?;
+    let Some(style_index) = find_field(&fields, "Style") else {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Format".to_owned(),
+            message: "[Events] Format is missing required 'Style' field".to_owned(),
+        });
+        return None;
+    };
+    let Some(text_index) = find_field(&fields, "Text") else {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Format".to_owned(),
+            message: "[Events] Format is missing required 'Text' field".to_owned(),
+        });
+        return None;
+    };
+    if text_index + 1 != fields.len() {
+        warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(line_no),
+            item: "Format".to_owned(),
+            message: "[Events] Format requires 'Text' to be the last field".to_owned(),
+        });
+        return None;
+    }
 
     Some(EventFormat {
         field_count: fields.len(),
         start_index,
         end_index,
         style_index,
-        text_index,
     })
 }
 
@@ -425,7 +460,7 @@ fn parse_dialogue_line(
         start,
         end,
         style: raw_style.to_owned(),
-        text: fields.get(format.text_index)?.to_string(),
+        text: (*fields.last()?).to_owned(),
     })
 }
 
@@ -524,7 +559,7 @@ mod tests {
         assert_eq!(doc.wrap_style, 2);
         assert_eq!(doc.subset_comments.len(), 1);
         assert!(doc.has_embedded_fonts_section);
-        assert_eq!(doc.embedded_items.len(), 1);
+        assert_eq!(doc.embedded_fonts.len(), 1);
         assert_eq!(doc.styles.len(), 1);
         assert_eq!(doc.dialogues.len(), 1);
         // Warnings: Style before Format, illegal Encoding 999, Dialogue before Format
@@ -574,5 +609,31 @@ mod tests {
         assert!(doc.has_v4_plus_styles_section);
         assert!(!doc.has_events_section);
         assert!(doc.extra_sections.is_empty());
+    }
+
+    #[test]
+    fn strips_leading_bom_and_rejects_non_trailing_text_column() {
+        let doc = parse_ass(concat!(
+            "\u{FEFF}[Script Info]\n",
+            "Title: BOM Test\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default, Arial\n",
+            "[Graphics]\n",
+            "filename: logo.png\n",
+            "[Events]\n",
+            "Format: Text, Style\n",
+            "Dialogue: Hello, world, Default\n",
+        ));
+
+        assert!(doc.has_script_info_section);
+        assert!(!doc.has_embedded_fonts_section);
+        assert!(doc.embedded_fonts.is_empty());
+        assert!(doc.dialogues.is_empty());
+        assert!(
+            doc.syntax_warnings
+                .iter()
+                .any(|w| w.message.contains("'Text' to be the last field"))
+        );
     }
 }

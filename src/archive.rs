@@ -78,17 +78,6 @@ impl ExtractionBudget {
     fn remaining(&self) -> u64 {
         self.max_total_bytes.saturating_sub(self.total_bytes)
     }
-
-    #[cfg(test)]
-    fn with_limits(max_entries: usize, max_entry_bytes: u64, max_total_bytes: u64) -> Self {
-        Self {
-            entries: 0,
-            total_bytes: 0,
-            max_entries,
-            max_entry_bytes,
-            max_total_bytes,
-        }
-    }
 }
 
 fn copy_entry<R: Read + ?Sized, W: Write + ?Sized>(
@@ -431,6 +420,18 @@ fn anyhow_to_io(error: anyhow::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ExtractionBudget {
+        fn with_limits(max_entries: usize, max_entry_bytes: u64, max_total_bytes: u64) -> Self {
+            Self {
+                entries: 0,
+                total_bytes: 0,
+                max_entries,
+                max_entry_bytes,
+                max_total_bytes,
+            }
+        }
+    }
 
     #[test]
     fn safe_relative_path_accepts_nested_paths() {
