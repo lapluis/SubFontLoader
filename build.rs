@@ -11,14 +11,12 @@ struct BinVersionInfo {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/SubFontLoader.manifest");
     println!("cargo:rerun-if-changed=Cargo.toml");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let has_collation = env::var_os("CARGO_FEATURE_COLLATION").is_some();
@@ -42,13 +40,61 @@ fn main() {
     }
 
     if is_msvc {
-        let manifest_path = manifest_dir.join("assets").join("SubFontLoader.manifest");
-        embed_manifest("SubFontLoader", &manifest_path);
+        let loader_manifest = generate_manifest(&out_dir, "SubFontLoader");
+        embed_manifest("SubFontLoader", &loader_manifest);
 
         if has_collation {
-            embed_manifest("SubFontChecker", &manifest_path);
+            let checker_manifest = generate_manifest(&out_dir, "SubFontChecker");
+            embed_manifest("SubFontChecker", &checker_manifest);
         }
     }
+}
+
+fn generate_manifest(out_dir: &Path, bin_name: &str) -> PathBuf {
+    let major = parse_version_part("CARGO_PKG_VERSION_MAJOR");
+    let minor = parse_version_part("CARGO_PKG_VERSION_MINOR");
+    let patch = parse_version_part("CARGO_PKG_VERSION_PATCH");
+
+    let manifest_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity
+    type="win32"
+    name="{bin_name}"
+    version="{major}.{minor}.{patch}.0"
+    processorArchitecture="*"
+  />
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}" />
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">system</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"#
+    );
+
+    let manifest_path = out_dir.join(format!("{bin_name}.manifest"));
+    write_if_changed(&manifest_path, &manifest_xml);
+    manifest_path
 }
 
 fn embed_manifest(bin_name: &str, manifest_path: &Path) {

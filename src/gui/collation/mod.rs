@@ -5,7 +5,10 @@ mod worker;
 use std::{
     env,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -15,6 +18,7 @@ use winsafe::{self as w, co, gui, prelude::*};
 
 use super::{
     commands, dialogs,
+    dispatch::{UiDispatcher, panic_message},
     layout::{
         WINDOW_SIZE, button, check_box, edit_multiline_text, filter_button_at, label,
         minimum_track_size, row_colors, set_window_visible, window_ex_style, window_style,
@@ -58,6 +62,7 @@ pub fn show_startup_error(message: &str) {
 #[derive(Clone)]
 struct CollationWindow {
     wnd: gui::WindowMain,
+    dispatcher: UiDispatcher,
     check_files_btn: gui::Button,
     check_dir_btn: gui::Button,
     clear_btn: gui::Button,
@@ -77,6 +82,8 @@ struct CollationWindow {
     result_edit: gui::Edit,
     status_bar: gui::StatusBar,
     row_kinds: Arc<Mutex<Vec<RowKind>>>,
+    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
 }
 
 impl CollationWindow {
@@ -100,6 +107,7 @@ impl CollationWindow {
             ex_style: window_ex_style(),
             ..Default::default()
         });
+        let dispatcher = UiDispatcher::new(wnd.clone());
 
         let _inputs_lbl = label(&wnd, LBL_INPUTS, 16, 19, 82);
         let check_files_btn = button(
@@ -237,6 +245,7 @@ impl CollationWindow {
 
         let app = Self {
             wnd,
+            dispatcher,
             check_files_btn,
             check_dir_btn,
             clear_btn,
@@ -256,10 +265,25 @@ impl CollationWindow {
             result_edit,
             status_bar,
             row_kinds: Arc::new(Mutex::new(Vec::new())),
+            active_cancel: Arc::new(Mutex::new(None)),
+            active_worker: Arc::new(Mutex::new(None)),
         };
 
+        app.dispatcher.bind();
         app.events(state, startup_inputs);
-        app.wnd.run_main(None)
+        let exit_code = app.wnd.run_main(None);
+        app.shutdown();
+        exit_code
+    }
+
+    fn shutdown(&self) {
+        self.dispatcher.close();
+        if let Some(cancel) = self.active_cancel.lock().unwrap().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.active_worker.lock().unwrap().take() {
+            let _ = handle.join();
+        }
     }
 
     fn events(&self, state: Arc<Mutex<CollationAppState>>, startup_inputs: Vec<PathBuf>) {
@@ -276,6 +300,15 @@ impl CollationWindow {
         self.wnd.on().wm_size(move |params| {
             if params.request != co::SIZE_R::MINIMIZED {
                 let _ = app.result_list.cols().get(3).set_width_to_fill();
+            }
+            Ok(())
+        });
+
+        let app = self.clone();
+        self.wnd.on().wm_destroy(move || {
+            app.dispatcher.close();
+            if let Some(cancel) = app.active_cancel.lock().unwrap().as_ref() {
+                cancel.store(true, Ordering::Relaxed);
             }
             Ok(())
         });
@@ -300,7 +333,10 @@ impl CollationWindow {
         let app = self.clone();
         let state_for_files = Arc::clone(&state);
         self.check_files_btn.on().bn_clicked(move || {
-            let paths = dialogs::choose_collation_files(app.wnd.hwnd())?;
+            let paths = dialogs::choose_input_files(
+                app.wnd.hwnd(),
+                "Choose Subtitles, Fonts, or Archives",
+            )?;
             if !paths.is_empty() {
                 app.start_check_inputs(Arc::clone(&state_for_files), paths);
             }
@@ -497,32 +533,44 @@ impl CollationWindow {
             }
         };
 
-        let dispatcher = self.wnd.clone();
+        if let Some(previous) = self.active_worker.lock().unwrap().take() {
+            let _ = previous.join();
+        }
+
+        let dispatcher = self.dispatcher.clone();
         let app = self.clone();
-        let progress_dispatcher = self.wnd.clone();
+        let progress_dispatcher = self.dispatcher.clone();
         let progress_app = self.clone();
         let progress_state = Arc::clone(&state);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.active_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
 
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker::run_task_with_progress(task, |progress| {
-                    if !progress.is_boundary() && last_emit.elapsed() < Duration::from_millis(50) {
-                        return;
-                    }
-                    last_emit = Instant::now();
-
-                    let app_for_ui = progress_app.clone();
-                    let state_for_ui = Arc::clone(&progress_state);
-                    progress_dispatcher.run_ui_thread(move || {
-                        let mut state = state_for_ui.lock().unwrap();
-                        if state.is_busy {
-                            state.set_progress(progress.processed, progress.total);
-                            app_for_ui.update_ui(&mut state);
+                worker::run_task_with_progress_and_cancel(
+                    task,
+                    |progress| {
+                        if !progress.is_boundary()
+                            && last_emit.elapsed() < Duration::from_millis(50)
+                        {
+                            return;
                         }
-                        Ok(())
-                    });
-                })
+                        last_emit = Instant::now();
+
+                        let app_for_ui = progress_app.clone();
+                        let state_for_ui = Arc::clone(&progress_state);
+                        progress_dispatcher.post(move || {
+                            let mut state = state_for_ui.lock().unwrap();
+                            if state.is_busy {
+                                state.set_progress(progress.processed, progress.total);
+                                app_for_ui.update_ui(&mut state);
+                            }
+                            Ok(())
+                        });
+                    },
+                    cancel,
+                )
             }))
             .unwrap_or_else(|payload| {
                 CollationEvent::Error(format!(
@@ -531,14 +579,19 @@ impl CollationWindow {
                 ))
             });
 
-            dispatcher.run_ui_thread(move || {
-                app.apply_event(Arc::clone(&state), event);
-                Ok(())
-            });
+            if !dispatcher.is_closed() {
+                dispatcher.post(move || {
+                    app.apply_event(Arc::clone(&state), event);
+                    Ok(())
+                });
+            }
         });
+
+        *self.active_worker.lock().unwrap() = Some(handle);
     }
 
     fn apply_event(&self, state: Arc<Mutex<CollationAppState>>, event: CollationEvent) {
+        *self.active_cancel.lock().unwrap() = None;
         let mut error_dialog = None;
 
         {
@@ -554,6 +607,11 @@ impl CollationWindow {
                     state.status = CollationStatus::Checked(view);
                     state.set_progress(total, total);
                     let _ = self.set_report_text(&rendered);
+                }
+                CollationEvent::Cancelled => {
+                    state.status = CollationStatus::Idle;
+                    state.last_notice = Some((RowKind::Info, "Check cancelled".to_owned()));
+                    state.progress = None;
                 }
                 CollationEvent::Error(error) => {
                     state.status = CollationStatus::Failed(error.clone());
@@ -754,15 +812,5 @@ impl CollationWindow {
     fn set_report_text(&self, text: &str) -> w::SysResult<()> {
         let text = edit_multiline_text(text);
         self.result_edit.set_text(&text)
-    }
-}
-
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic payload".to_owned()
     }
 }

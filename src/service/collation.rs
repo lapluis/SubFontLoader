@@ -3,6 +3,7 @@ use std::{
     convert::Infallible,
     fs,
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::UNIX_EPOCH,
 };
 
@@ -18,6 +19,7 @@ use crate::{
             resolve_spec_with_fallbacks, select_style_candidates,
         },
     },
+    index::IndexCancelledError,
     model::{FontSpecRequest, normalize_font_name},
     scanner::{self, CollationFontInput},
     subtitle::{self, RealStyleLookup, SubtitleAnalyzeOptions, SubtitleFileError},
@@ -25,7 +27,9 @@ use crate::{
 
 use super::{
     CheckWarning, CheckWarningKind, FailedFont,
-    diagnostics::{collect_subtitle_diagnostics_with_lookup, verify_glyph_coverage_with_checker},
+    diagnostics::{
+        collect_subtitle_diagnostics_with_lookup, verify_glyph_coverage_with_checker_and_cancel,
+    },
     push_unique_alias,
 };
 
@@ -84,13 +88,32 @@ pub fn collate_subtitles_and_fonts(
 pub fn collate_subtitles_and_fonts_with_progress<F>(
     inputs: &[PathBuf],
     options: CollationOptions,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<CollationOutcome>
 where
     F: FnMut(usize, usize),
 {
+    collate_subtitles_and_fonts_with_progress_and_cancel(
+        inputs,
+        options,
+        on_progress,
+        &AtomicBool::new(false),
+    )
+}
+
+pub fn collate_subtitles_and_fonts_with_progress_and_cancel<F>(
+    inputs: &[PathBuf],
+    options: CollationOptions,
+    mut on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<CollationOutcome>
+where
+    F: FnMut(usize, usize),
+{
+    check_cancelled(cancel)?;
     let prepared =
         scanner::prepare_collation_inputs(inputs).context("failed to prepare collation inputs")?;
+    check_cancelled(cancel)?;
     if prepared.subtitles.is_empty() {
         if prepared.warnings.is_empty() {
             bail!("no supported subtitle files (.ass, .ssa) were found");
@@ -107,6 +130,7 @@ where
             skip_zero_duration: options.skip_zero_duration_lines,
         },
     )?;
+    check_cancelled(cancel)?;
 
     let required_alias_count = font_report.required_fonts.len();
     let declared_but_unused_aliases = font_report
@@ -142,7 +166,8 @@ where
         &prepared.fonts,
         options.check_missing_glyphs.then_some(&mut glyph_checker),
         &mut on_progress,
-    );
+        cancel,
+    )?;
 
     collect_subtitle_diagnostics_with_lookup(&font_report, &collection, &mut check_warnings);
 
@@ -212,12 +237,13 @@ where
     missing_names.retain(|name| !matched_names.contains(&name.to_lowercase()));
 
     if options.check_missing_glyphs {
-        verify_glyph_coverage_with_checker(
+        verify_glyph_coverage_with_checker_and_cancel(
             &font_report,
             &glyph_targets,
             &mut glyph_checker,
+            cancel,
             &mut check_warnings,
-        );
+        )?;
     }
 
     let mut used_font_files = Vec::new();
@@ -329,7 +355,8 @@ impl InMemoryFontCollection {
         inputs: &[CollationFontInput],
         mut glyph_checker: Option<&mut GlyphCoverageChecker>,
         on_progress: &mut F,
-    ) -> (Self, Vec<FailedFont>)
+        cancel: &AtomicBool,
+    ) -> Result<(Self, Vec<FailedFont>)>
     where
         F: FnMut(usize, usize),
     {
@@ -340,6 +367,7 @@ impl InMemoryFontCollection {
         on_progress(0, total);
 
         for (idx, input) in inputs.iter().enumerate() {
+            check_cancelled(cancel)?;
             let modified_at = fs::metadata(&input.path)
                 .ok()
                 .and_then(|m| m.modified().ok())
@@ -460,7 +488,7 @@ impl InMemoryFontCollection {
             collection.family_distinct_styles.insert(fam, styles.len());
         }
 
-        (collection, failed_fonts)
+        Ok((collection, failed_fonts))
     }
 
     fn match_spec(&self, req: &FontSpecRequest) -> Option<InMemorySpecMatch> {
@@ -582,6 +610,13 @@ impl RealStyleLookup for InMemoryFontCollection {
             (false, false) => self.alias_entries.contains_key(&norm),
         }
     }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IndexCancelledError.into());
+    }
+    Ok(())
 }
 
 fn build_duplicate_detail(sorted_competing: &[IndexedFaceEntry]) -> Option<String> {

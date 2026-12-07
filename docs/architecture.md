@@ -16,7 +16,7 @@ flowchart TD
         BIN_GUI["main.rs (SubFontLoader.exe)"]
         BIN_CHECK["bin/sub_font_checker.rs (SubFontChecker.exe)"]
         CHECK_GUI["gui::collation"]
-        GUI["gui\napp · layout · dialogs · state · view_model · worker · config · commands"]
+        GUI["gui\napp · dispatch · layout · dialogs · state · view_model · worker · config · commands"]
     end
 
     subgraph Application["Application Service Layer"]
@@ -25,7 +25,7 @@ flowchart TD
     end
 
     subgraph Domain["Orthogonal Domain & Infrastructure Modules"]
-        IDX["index\nschema (v7) · store (redb/parallel/cancel) · query · system (in-memory cache)"]
+        IDX["index\nschema (v8) · store (redb/parallel/cancel) · query · system (in-memory cache)"]
         FONT["font\nnames · style_match · glyphs"]
         SUB["subtitle\nencoding · ass · fonts · compat · diagnostics"]
         SCAN["scanner\nfiles (walkdir/drop/archive prep) · system_fonts (Windows dirs & registry)"]
@@ -117,9 +117,9 @@ src/
 │   └── system_fonts.rs     # Windows system font directory & registry font path enumeration
 ├── font/
 │   ├── mod.rs              # Pure static font analysis facade
-│   ├── names.rs            # ttf-parser name/head/OS2/maxp decoding, alias synthesis, is_family_name_id
-│   ├── style_match.rs      # Bold/weight/italic style matching and direct-binding rules
-│   └── glyphs.rs           # On-demand cmap UTF-32 glyph coverage checker
+│   ├── names.rs            # ttf-parser name/head/OS2/maxp decoding (incl. legacy CJK encodings), alias synthesis, family/GDI ID helpers
+│   ├── style_match.rs      # Unified style matching, width/GDI tie-breaking, fallback redirects, and direct-binding rules
+│   └── glyphs.rs           # Bounded 128 MiB cmap UTF-32 glyph coverage checker
 ├── subtitle/
 │   ├── mod.rs              # Pure subtitle analysis facade
 │   ├── encoding.rs         # BOM, ASS charset hint, and CJK fallback decoding
@@ -129,10 +129,10 @@ src/
 │   └── fonts.rs            # Lazy inline state machine, character collection, and style checks
 ├── index/
 │   ├── mod.rs              # Local redb index and in-memory system font library facade
-│   ├── schema.rs           # Internal redb Schema v7 table definitions, records, and bincode codecs
-│   ├── store.rs            # redb store, metadata pre-filtering incremental diff, compaction, cancellation, parallel parsing
+│   ├── schema.rs           # Internal redb Schema v8 table definitions, records, and validated bincode codecs
+│   ├── store.rs            # redb store, self-healing open/inspect, metadata pre-filtering incremental diff, compaction, cancellation, parallel parsing
 │   ├── query.rs            # MultimapTable reverse lookup, IndexQuerySession caching, style-aware resolution, duplicate arbitration
-│   └── system.rs           # SystemFontLibrary in-memory cache built from caller-provided paths
+│   └── system.rs           # Refreshable SystemFontLibrary in-memory cache built from caller-provided paths
 ├── font_loader/
 │   ├── mod.rs              # Pure Win32 GDI font loader facade
 │   ├── windows.rs          # Win32 GDI wrappers (Add/RemoveFontResourceW, WM_FONTCHANGE)
@@ -150,13 +150,14 @@ src/
     │   ├── view_model.rs   # Filtered result rows and text report
     │   └── worker.rs       # Adapts service progress, outcomes, and errors for the window
     ├── app/
-    │   ├── mod.rs          # MainWindow setup, worker orchestration, and event application
-    │   ├── events.rs       # Control event wiring and user action handlers
+    │   ├── mod.rs          # MainWindow setup, worker orchestration, synchronized shutdown, and event application
+    │   ├── events.rs       # Control event wiring, idle WM_FONTCHANGE cache invalidation, and user action handlers
     │   └── render.rs       # Layout fitting, result list syncing, and status/progress rendering
+    ├── dispatch.rs         # Shared non-blocking PostMessageW UI callback queue for both windows
     ├── layout.rs           # Control builders, DPI sizing, and list row styling
-    ├── dialogs.rs          # Win32 file/folder pickers, clipboard, and message box helpers
+    ├── dialogs.rs          # Unified Win32 file/folder pickers, clipboard, and message box helpers
     ├── commands.rs         # UI labels and file name constants
-    ├── config.rs           # TOML config persistence
+    ├── config.rs           # Atomic TOML config persistence and relative font_root resolution
     ├── state.rs            # AppState, IndexStatus, and LoadStatus state machine
     ├── view_model.rs       # SubtitleLoadView, ResultRow filtering, and text report rendering
     └── worker.rs           # Background task/event adapter delegating exclusively to `service`
@@ -171,7 +172,7 @@ src/
 | **Infrastructure** | `scanner` | Directory/archive input preparation, recursive/top-level font & subtitle scanning, drop classification, flat `[Fonts]` archive validation, `paths_equal`, and Windows system font directory/registry path discovery. |
 | **Domain** | `font` | Pure static OpenType/TTC parsing (`names`), style-matching/fallback scoring (`style_match`), and on-demand `cmap` glyph coverage checks (`glyphs`). |
 | **Domain** | `subtitle` | Pure subtitle encoding detection, ASS/SSA section parsing, inline override-tag (`\fn`, `\r`, `\t(...)`) font usage analysis, and compatibility/syntax diagnostics. |
-| **Domain / Storage** | `index` | Encapsulated `redb` Schema v7 store with incremental metadata pre-filtering, `std::thread::scope` parallel parsing, `AtomicBool` cancellation, `IndexQuerySession` read caching, and `SystemFontLibrary` in-memory matching. |
+| **Domain / Storage** | `index` | Encapsulated `redb` Schema v8 store with self-healing corruption recovery, incremental metadata pre-filtering, `std::thread::scope` parallel parsing, `AtomicBool` cancellation, `IndexQuerySession` read caching, and refreshable `SystemFontLibrary` in-memory matching. |
 | **Infrastructure** | `font_loader` | Pure Win32 GDI registration (`AddFontResourceW`/`RemoveFontResourceW`), `WM_FONTCHANGE` broadcast, and `FontSession` reverse-order unload/retry tracking. |
 | **Application** | `service` | Application orchestration and GUI facade: `ManagedFontSession`, startup index inspection/update, index rebuild & root switching (`switch_font_root_with_cancel`), subtitle resolution & joint diagnostics, and direct font/archive loading. |
 | **Presentation** | `main.rs` / `gui` | Native WinSafe GUI and executable launcher (`SubFontLoader.exe`), strictly interacting only with `service`. |
@@ -181,6 +182,7 @@ src/
 ## Key Design Decisions
 
 - **Encapsulated storage & decoupled scanning**: `redb` table definitions and `bincode` codecs are private to `index`, and `index` never walks directories or reads the Windows registry directly—`service` feeds discovered paths from `scanner` into `index` while preserving `(file_size, modified_at, extension)` incremental pre-filtering.
-- **Deterministic temporary archive lifetimes**: `service::ManagedFontSession` stores `FontSession` before `Vec<ArchiveExtraction>`, guaranteeing Rust's field drop order unloads Windows GDI font registrations before removing temporary extraction directories.
+- **Deterministic temporary archive lifetimes & synchronized UI shutdown**: `service::ManagedFontSession` stores `FontSession` before `Vec<ArchiveExtraction>`, guaranteeing Rust's field drop order unloads Windows GDI font registrations before removing temporary extraction directories. Both GUI windows dispatch worker callbacks asynchronously via `PostMessageW` (`gui::dispatch`) and cancel/join in-flight workers on exit before unloading GDI fonts and dropping temp folders.
+- **Per-binary generated Windows manifests**: `build.rs` generates per-executable manifests (`SubFontLoader` / `SubFontChecker`) from Cargo package metadata with Common Controls v6, DPI awareness, and `longPathAware`.
 - **Strict GUI boundary**: `gui` depends exclusively on `service` (which re-exports read-only status/progress value types without DTO bloat), enforced by `architecture_tests::module_dependency_matrix_is_strictly_enforced`.
 - **Structured warnings over `stderr` printing**: Core library functions (`scanner`, `index`) return structured warnings instead of writing to `stderr`, avoiding lost output under `windows_subsystem = "windows"`.

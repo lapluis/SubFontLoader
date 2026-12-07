@@ -74,7 +74,7 @@ impl AppState {
     }
 
     pub fn has_active_load(&self) -> bool {
-        matches!(&self.load_status, LoadStatus::Loaded(_)) || self.loaded_font_count() > 0
+        self.loaded_font_count() > 0
     }
 
     pub fn window_title(&self) -> String {

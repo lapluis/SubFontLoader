@@ -40,10 +40,23 @@ impl MainWindow {
 
         let app = self.clone();
         self.wnd.on().wm_destroy(move || {
+            app.dispatcher.close();
             if let Some(cancel) = app.active_cancel.lock().unwrap().as_ref() {
                 cancel.store(true, Ordering::Relaxed);
             }
             Ok(())
+        });
+
+        let state_for_fontchange = Arc::clone(&state);
+        self.wnd.on().wm(co::WM::FONTCHANGE, move |_| {
+            let should_invalidate = {
+                let state = state_for_fontchange.lock().unwrap();
+                !state.is_busy && !state.has_active_load()
+            };
+            if should_invalidate {
+                service::invalidate_system_font_library();
+            }
+            Ok(0)
         });
 
         let app = self.clone();
@@ -86,7 +99,10 @@ impl MainWindow {
             if state_for_load.lock().unwrap().has_active_load() {
                 app.start_unload(Arc::clone(&state_for_load));
             } else {
-                let paths = dialogs::choose_subtitle_files(app.wnd.hwnd())?;
+                let paths = dialogs::choose_input_files(
+                    app.wnd.hwnd(),
+                    "Choose Subtitle Files, Fonts, or Archives",
+                )?;
                 if !paths.is_empty() {
                     app.start_load_inputs(Arc::clone(&state_for_load), paths);
                 }
@@ -289,6 +305,9 @@ impl MainWindow {
     fn change_font_root(&self, state: Arc<Mutex<AppState>>, folder: PathBuf) -> w::AnyResult<()> {
         let task = {
             let mut state = state.lock().unwrap();
+            if state.is_busy {
+                return Ok(());
+            }
             let new_root = folder.canonicalize().unwrap_or(folder);
             let old_root = state
                 .font_root
@@ -299,9 +318,6 @@ impl MainWindow {
                 return Ok(());
             }
 
-            state.font_root = new_root.clone();
-            state.config.font_root = new_root.to_string_lossy().into_owned();
-            state.config.save(&state.config_path)?;
             state.index_status = IndexStatus::building();
             state.load_status = LoadStatus::Idle;
             state.last_notice = None;

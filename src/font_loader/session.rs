@@ -1,8 +1,27 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::windows;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontLoadCancelledError;
+
+impl fmt::Display for FontLoadCancelledError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("font load operation cancelled")
+    }
+}
+
+impl std::error::Error for FontLoadCancelledError {}
+
+pub fn is_font_load_cancelled(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<FontLoadCancelledError>().is_some()
+}
 
 #[derive(Debug, Clone)]
 pub struct LoadedFont {
@@ -19,12 +38,14 @@ pub struct FailedFont {
 pub struct LoadSummary {
     pub loaded: Vec<LoadedFont>,
     pub failed: Vec<FailedFont>,
+    pub broadcast_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct UnloadSummary {
     pub unloaded: Vec<LoadedFont>,
     pub failed: Vec<FailedFont>,
+    pub broadcast_warning: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -47,23 +68,68 @@ impl FontSession {
     pub fn load_fonts_with_progress<I, F>(
         &mut self,
         paths: I,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<LoadSummary>
     where
         I: IntoIterator<Item = PathBuf>,
         F: FnMut(usize, usize),
     {
+        self.load_fonts_with_progress_and_cancel(paths, on_progress, &AtomicBool::new(false))
+    }
+
+    pub fn load_fonts_with_progress_and_cancel<I, F>(
+        &mut self,
+        paths: I,
+        on_progress: F,
+        cancel: &AtomicBool,
+    ) -> Result<LoadSummary>
+    where
+        I: IntoIterator<Item = PathBuf>,
+        F: FnMut(usize, usize),
+    {
+        self.load_each_with_progress_and_cancel(
+            paths,
+            |path| windows::add_font_resource(path).map(|_| ()),
+            windows::remove_font_resource,
+            windows::broadcast_font_change,
+            on_progress,
+            cancel,
+        )
+    }
+
+    fn load_each_with_progress_and_cancel<I, A, R, B, F>(
+        &mut self,
+        paths: I,
+        mut add: A,
+        mut remove: R,
+        mut broadcast: B,
+        mut on_progress: F,
+        cancel: &AtomicBool,
+    ) -> Result<LoadSummary>
+    where
+        I: IntoIterator<Item = PathBuf>,
+        A: FnMut(&Path) -> Result<()>,
+        R: FnMut(&Path) -> Result<()>,
+        B: FnMut() -> Result<()>,
+        F: FnMut(usize, usize),
+    {
         let paths: Vec<PathBuf> = paths.into_iter().collect();
         let total = paths.len();
         let mut summary = LoadSummary::default();
+        let mut newly_added = Vec::<LoadedFont>::new();
 
         on_progress(0, total);
 
         for (idx, path) in paths.into_iter().enumerate() {
-            match windows::add_font_resource(&path) {
-                Ok(_) => {
+            if cancel.load(Ordering::Relaxed) {
+                self.rollback_batch(newly_added, &mut remove);
+                return Err(FontLoadCancelledError.into());
+            }
+
+            match add(&path) {
+                Ok(()) => {
                     let loaded = LoadedFont { path };
-                    self.loaded.push(loaded.clone());
+                    newly_added.push(loaded.clone());
                     summary.loaded.push(loaded);
                 }
                 Err(error) => summary.failed.push(FailedFont {
@@ -74,30 +140,58 @@ impl FontSession {
             on_progress(idx + 1, total);
         }
 
-        if !summary.loaded.is_empty() {
-            windows::broadcast_font_change()
-                .context("failed to broadcast font-change notification after loading fonts")?;
+        if cancel.load(Ordering::Relaxed) {
+            self.rollback_batch(newly_added, &mut remove);
+            return Err(FontLoadCancelledError.into());
+        }
+
+        self.loaded.extend(newly_added);
+
+        if !summary.loaded.is_empty()
+            && let Err(error) = broadcast()
+        {
+            summary.broadcast_warning = Some(format!(
+                "failed to broadcast font-change notification after loading fonts: {error:#}"
+            ));
         }
 
         Ok(summary)
     }
 
-    pub fn unload_all(&mut self) -> Result<UnloadSummary> {
+    fn rollback_batch<R>(&mut self, batch: Vec<LoadedFont>, remove: &mut R)
+    where
+        R: FnMut(&Path) -> Result<()>,
+    {
+        let mut retained = Vec::new();
+        for font in batch.into_iter().rev() {
+            if remove(&font.path).is_err() {
+                retained.push(font);
+            }
+        }
+        retained.reverse();
+        self.loaded.extend(retained);
+    }
+
+    pub fn unload_all(&mut self) -> UnloadSummary {
         self.unload_all_with_progress(|_, _| {})
     }
 
-    pub fn unload_all_with_progress<F>(&mut self, on_progress: F) -> Result<UnloadSummary>
+    pub fn unload_all_with_progress<F>(&mut self, on_progress: F) -> UnloadSummary
     where
         F: FnMut(usize, usize),
     {
-        let summary = self.unload_each_with_progress(windows::remove_font_resource, on_progress);
+        let mut summary =
+            self.unload_each_with_progress(windows::remove_font_resource, on_progress);
 
-        if !summary.unloaded.is_empty() || !summary.failed.is_empty() {
-            windows::broadcast_font_change()
-                .context("failed to broadcast font-change notification after unloading fonts")?;
+        if !summary.unloaded.is_empty()
+            && let Err(error) = windows::broadcast_font_change()
+        {
+            summary.broadcast_warning = Some(format!(
+                "failed to broadcast font-change notification after unloading fonts: {error:#}"
+            ));
         }
 
-        Ok(summary)
+        summary
     }
 
     fn unload_each_with_progress<F, P>(
@@ -147,17 +241,19 @@ impl FontSession {
 
 impl Drop for FontSession {
     fn drop(&mut self) {
-        match self.unload_all() {
-            Ok(summary) => {
-                for failure in summary.failed {
-                    eprintln!(
-                        "Failed to unload {}: {}",
-                        failure.path.display(),
-                        failure.error
-                    );
-                }
-            }
-            Err(error) => eprintln!("{error:#}"),
+        if self.loaded.is_empty() {
+            return;
+        }
+        let summary = self.unload_all();
+        for failure in summary.failed {
+            eprintln!(
+                "Failed to unload {}: {}",
+                failure.path.display(),
+                failure.error
+            );
+        }
+        if let Some(warning) = summary.broadcast_warning {
+            eprintln!("{warning}");
         }
     }
 }
@@ -284,6 +380,82 @@ mod tests {
 
         assert_eq!(summary.failed.len(), 2);
         assert_eq!(events, vec![(0, 2), (1, 2), (2, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_load_rolls_back_newly_added_fonts_in_reverse_and_retains_failed_rollbacks() {
+        let mut session = session_with(&["preexisting.ttf"]);
+        let cancel = AtomicBool::new(false);
+        let removed_order = RefCell::new(Vec::new());
+        let broadcasted = RefCell::new(false);
+
+        let err = session
+            .load_each_with_progress_and_cancel(
+                vec![PathBuf::from("batch_1.ttf"), PathBuf::from("batch_2.ttf")],
+                |path| {
+                    if path == Path::new("batch_2.ttf") {
+                        // Simulate cancellation occurring as the final font finishes adding
+                        // (tests the post-loop pre-broadcast cancellation check!).
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+                |path| {
+                    removed_order.borrow_mut().push(path.to_path_buf());
+                    if path == Path::new("batch_1.ttf") {
+                        anyhow::bail!("locked by renderer");
+                    }
+                    Ok(())
+                },
+                || {
+                    *broadcasted.borrow_mut() = true;
+                    Ok(())
+                },
+                |_, _| {},
+                &cancel,
+            )
+            .unwrap_err();
+
+        assert!(is_font_load_cancelled(&err));
+        assert!(!*broadcasted.borrow());
+        assert_eq!(
+            *removed_order.borrow(),
+            vec![PathBuf::from("batch_2.ttf"), PathBuf::from("batch_1.ttf")]
+        );
+        // `preexisting.ttf` and `batch_1.ttf` (whose rollback removal failed) remain tracked.
+        let tracked: Vec<_> = session.loaded.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(
+            tracked,
+            vec![
+                PathBuf::from("preexisting.ttf"),
+                PathBuf::from("batch_1.ttf")
+            ]
+        );
+        // Prevent Drop from calling real Win32 RemoveFontResourceW on fake test paths.
+        session.loaded.clear();
+    }
+
+    #[test]
+    fn broadcast_failure_on_load_is_recorded_as_warning_instead_of_error() -> Result<()> {
+        let mut session = FontSession::new();
+        let cancel = AtomicBool::new(false);
+        let summary = session.load_each_with_progress_and_cancel(
+            vec![PathBuf::from("ok.ttf")],
+            |_| Ok(()),
+            |_| Ok(()),
+            || anyhow::bail!("broadcast timed out"),
+            |_, _| {},
+            &cancel,
+        )?;
+        assert_eq!(summary.loaded.len(), 1);
+        assert!(
+            summary
+                .broadcast_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("broadcast timed out"))
+        );
+        session.loaded.clear();
         Ok(())
     }
 }

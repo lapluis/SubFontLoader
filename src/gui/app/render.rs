@@ -102,11 +102,7 @@ impl MainWindow {
         let loaded_count = state.loaded_font_count();
 
         let load_button_text = if has_active_load {
-            if loaded_count > 0 {
-                format!("{} ({loaded_count})", commands::BTN_UNLOAD_FONTS)
-            } else {
-                commands::BTN_UNLOAD_FONTS.to_owned()
-            }
+            format!("{} ({loaded_count})", commands::BTN_UNLOAD_FONTS)
         } else {
             commands::BTN_LOAD_SUBTITLE_FILES.to_owned()
         };

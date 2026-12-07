@@ -1,6 +1,9 @@
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
 
-use crate::service::{self, CollationOptions};
+use crate::service::{self, CollationOptions, is_operation_cancelled};
 
 use super::view_model::CollationView;
 
@@ -13,6 +16,7 @@ pub struct CollationTask {
 #[derive(Debug)]
 pub enum CollationEvent {
     Checked(CollationView),
+    Cancelled,
     Error(String),
 }
 
@@ -28,16 +32,22 @@ impl CollationProgress {
     }
 }
 
-pub fn run_task_with_progress<F>(task: CollationTask, mut on_progress: F) -> CollationEvent
+pub fn run_task_with_progress_and_cancel<F>(
+    task: CollationTask,
+    mut on_progress: F,
+    cancel: Arc<AtomicBool>,
+) -> CollationEvent
 where
     F: FnMut(CollationProgress),
 {
-    match service::collate_subtitles_and_fonts_with_progress(
+    match service::collate_subtitles_and_fonts_with_progress_and_cancel(
         &task.inputs,
         task.options,
         |processed, total| on_progress(CollationProgress { processed, total }),
+        &cancel,
     ) {
         Ok(outcome) => CollationEvent::Checked(CollationView::from_outcome(outcome)),
+        Err(error) if is_operation_cancelled(&error) => CollationEvent::Cancelled,
         Err(error) => CollationEvent::Error(format!("{error:#}")),
     }
 }

@@ -66,7 +66,7 @@ cargo run --features collation --bin SubFontChecker -- .\subs .\fonts
 
 `SubFontLoader.exe` stores `SubFontLoader.toml` and `font_index.redb` next to the executable.
 
-- **Startup & incremental indexing**: inspects `font_index.redb` on launch and runs incremental updates automatically (skipping writes when nothing changed). Use **Change Folder...** to switch the indexed font library or **Update Index** to refresh manually.
+- **Startup & incremental indexing**: performs a fast read-only inspection of `font_index.redb` on launch without scanning the font folder automatically. Click **Update Index** to build or incrementally refresh the index (skipping writes when nothing changed), or **Change Folder...** to switch the indexed font library.
 - **Subtitle resolution**: accepts `.ass`, `.ssa`, folders, and `.zip`/`.7z`/`.rar` archives via CLI arguments, drag-and-drop, **Load Files / Archive...**, or **Load Folder...**.
 - **Direct font loading**: dropping only font files (`.ttf`/`.otf`/`.ttc`/`.otc`) or a single flat `*[Fonts].{zip,7z,rar}` archive (fonts directly at the archive root, no subdirectories or non-font files) validates and loads those fonts directly without needing a ready index.
 - **Interactive results**: color-coded table with category filters (`All`, `Loaded`, `Missing`, `Warnings`, `Failed`, `System`, `Unused`), double-click row copy, **Copy Report**, and **Raw Text View** / **Table View** toggle.
@@ -92,7 +92,7 @@ skip_zero_duration_lines = true
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `font_root` | `""` | Font directory to index; empty uses the executable directory |
+| `font_root` | `""` | Font directory to index; empty uses the executable directory, and relative paths resolve against the executable directory |
 | `avoid_system_fonts` | `true` | Skip local fonts whose aliases already exist in Windows font directories |
 | `check_missing_glyphs` | `true` | Check selected font faces for missing glyphs used in subtitle dialogue |
 | `skip_zero_duration_lines` | `true` | Ignore zero-duration dialogue events when collecting font usage and glyphs |

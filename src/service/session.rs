@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 use anyhow::Result;
 
@@ -46,19 +46,33 @@ impl ManagedFontSession {
         self.session.load_fonts_with_progress(paths, on_progress)
     }
 
-    pub fn unload_all(&mut self) -> Result<UnloadSummary> {
+    pub fn load_fonts_with_progress_and_cancel<I, F>(
+        &mut self,
+        paths: I,
+        on_progress: F,
+        cancel: &AtomicBool,
+    ) -> Result<LoadSummary>
+    where
+        I: IntoIterator<Item = PathBuf>,
+        F: FnMut(usize, usize),
+    {
+        self.session
+            .load_fonts_with_progress_and_cancel(paths, on_progress, cancel)
+    }
+
+    pub fn unload_all(&mut self) -> UnloadSummary {
         self.unload_all_with_progress(|_, _| {})
     }
 
-    pub fn unload_all_with_progress<F>(&mut self, on_progress: F) -> Result<UnloadSummary>
+    pub fn unload_all_with_progress<F>(&mut self, on_progress: F) -> UnloadSummary
     where
         F: FnMut(usize, usize),
     {
-        let summary = self.session.unload_all_with_progress(on_progress)?;
+        let summary = self.session.unload_all_with_progress(on_progress);
         if self.session.loaded_count() == 0 {
             self.extractions.clear();
         }
-        Ok(summary)
+        summary
     }
 
     pub fn loaded_count(&self) -> usize {
@@ -127,7 +141,7 @@ mod tests {
         assert_eq!(managed.loaded_count(), 1);
         assert!(extracted_root.is_dir());
 
-        let unload = managed.unload_all()?;
+        let unload = managed.unload_all();
         assert_eq!(unload.unloaded.len(), 1);
         assert_eq!(managed.loaded_count(), 0);
         assert!(

@@ -18,9 +18,9 @@ Both **SubFontLoader** and **SubFontChecker** run the same subtitle parsing, sty
 | `ASS Syntax` | `AssSyntax` | Malformed section/format lines, invalid `Bold`/`Italic`/`Encoding`/`\fe`, or bare `@` in font names | Always enabled |
 | `Tag Residue` | `TagResidue` | SRT/HTML tag residue (`<b>`, `<i>`, ` face=`) or non-ASCII characters inside `{...}` override blocks | Always enabled |
 | `Font Subset` / `Embedded Fonts` | `SubsetOrEmbedded` | `; Font Subset:` comments in `[Script Info]` or an embedded `[Fonts]` section | Always enabled |
-| `Missing Section` | `MissingSection` | Subtitle is missing one or more core ASS sections (`[Script Info]`, `[V4+ Styles]`, `[Events]`) | `SubFontChecker` only |
-| `Extra Section` | `ExtraSection` | Subtitle contains any section outside `[Script Info]`, `[V4+ Styles]`, and `[Events]` (e.g. `[Aegisub Project Garbage]`, `[Aegisub Extradata]`, `[V4 Styles]`, `[Fonts]`, `[Graphics]`) | `SubFontChecker` only |
-| `Input / Index` | `InputOrIndex` | Unreadable paths, archive extraction issues, or font-scan warnings | Always enabled |
+| `Missing Section` | `MissingSection` | Subtitle is missing one or more core ASS V4+ sections (`[Script Info]`, `[V4+ Styles]`, `[Events]`) | Always enabled |
+| `Extra Section` | `ExtraSection` | Subtitle contains any section outside `[Script Info]`, `[V4+ Styles]`, and `[Events]` (e.g. `[Aegisub Project Garbage]`, `[Aegisub Extradata]`, `[V4 Styles]`, `[Fonts]`, `[Graphics]`) | Always enabled |
+| `Input / Index` / `Font Read Error` / `Broadcast Warning` | `InputOrIndex` | Unreadable paths, archive extraction issues, glyph font read failures, or GDI broadcast warnings | Always enabled |
 
 ---
 
@@ -68,10 +68,12 @@ Subtitle font usage is determined by a lazy inline state machine over `[Events]`
 - **`Font Subset`**: `; Font Subset:` mapping comments in `[Script Info]`, indicating the script was previously subsetted.
 - **`Embedded Fonts`**: presence of a `[Fonts]` section (listing embedded font/file names when present), warning that external library lookup may not match embedded font names.
 
-### `Missing Section` & `Extra Section` (`SubFontChecker` only)
+### `Missing Section` & `Extra Section`
 
-- **`Missing Section`**: flags when a subtitle file omits any of the three core ASS sections: `[Script Info]`, `[V4+ Styles]`, or `[Events]` (case-insensitive).
-- **`Extra Section`**: flags any `[...]` section header outside the three core ASS sections (case-insensitive), such as `[Aegisub Project Garbage]`, `[Aegisub Extradata]`, `[V4 Styles]`, `[Fonts]`, or `[Graphics]`.
+Both `SubFontLoader` and `SubFontChecker` enforce a strict ASS V4+ section structure policy (while still parsing `[V4 Styles]` font definitions when legacy SSA scripts are loaded):
+
+- **`Missing Section`**: flags when a subtitle file omits any of the three core ASS V4+ sections: `[Script Info]`, `[V4+ Styles]`, or `[Events]` (case-insensitive).
+- **`Extra Section`**: flags any `[...]` section header outside the three core ASS V4+ sections (case-insensitive), such as `[Aegisub Project Garbage]`, `[Aegisub Extradata]`, `[V4 Styles]`, `[Fonts]`, or `[Graphics]`.
 
 ---
 
@@ -119,7 +121,7 @@ When resolving each requested `(font_name, weight, is_italic)` specification:
 - **Italic selection**:
   - `Italic` (`\i1`): matches a true italic face; falls back to faux italic if the family has a single style, has no italic face at all, or is a CJK/large-glyph face (`num_glyphs >= 6000` or has a CJK name).
   - Non-italic (`\i0`): requires `!is_italic`.
-- **Closest fallback (`Style Fallback`)**: if no face passes strict matching (for example `\b550` when only 400 and 700 exist, or `\i0` when only an Italic face exists), the closest face by `(italic_mismatch, |weight_class - target_weight|)` is selected and a **`Style Fallback`** warning is emitted.
+- **Closest fallback (`Style Fallback`)**: if no face passes strict matching (for example `\b550` when only 400 and 700 exist, or `\i0` when only an Italic face exists), the closest face by `(italic_mismatch, |weight_class - target_weight|, !is_gdi_family_match, |width_class - 5|)` is selected and a **`Style Fallback`** warning is emitted (for both local/collation fonts and Windows system fonts). GDI family-ID (`name_id = 1`) and OS/2 `width_class` tie-breaking also prevent condensed subfamilies (such as `Arial Narrow`) from overriding or merging with normal-width faces (`Arial`).
 - **System vs. local priority (`SubFontLoader`)**: when `avoid_system_fonts` is enabled, a Windows system font is skipped/used unless the local font library provides a strictly higher style-match quality (e.g., Windows only has Regular while the local library has a real Bold face).
 - **Duplicate arbitration (`Duplicate Font`)**: when multiple font files satisfy the same winning style, the face with the higher OpenType `head.fontRevision` (and then newer file modification time) is selected, and a **`Duplicate Font`** warning is emitted.
 
@@ -129,6 +131,6 @@ When resolving each requested `(font_name, weight, is_italic)` specification:
 
 Enabled by default via `check_missing_glyphs = true`:
 
-- Every non-whitespace character collected from dialogue under a `(font_name, weight, is_italic)` spec is checked against the selected font face's Unicode `cmap` table (`ttf-parser`).
-- If the face has no usable Unicode `cmap` subtable, a **`No Char Map`** warning is emitted once per font.
+- Every non-whitespace character collected from dialogue under a `(font_name, weight, is_italic)` spec is checked against the selected font face's Unicode `cmap` table (`ttf-parser`), using a bounded 128 MiB FIFO font-byte cache.
+- If the face has no usable Unicode `cmap` subtable, a **`No Char Map`** warning is emitted once per font; if reading or parsing the font file fails during glyph verification, a **`Font Read Error`** warning is emitted.
 - Missing characters are aggregated per font across all specs and reported as a **`Missing Chars`** warning showing the missing count, character list, and up to 3 subtitle files (with up to 5 line numbers per file).

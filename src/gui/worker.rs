@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use crate::service::{
     self, FontIndexInspection, IndexProgress, ManagedFontSession, ScanSummary,
-    SubtitleResolveOptions, is_index_cancelled,
+    SubtitleResolveOptions, UnloadSummary, is_operation_cancelled,
 };
 
 use super::view_model::SubtitleLoadView;
@@ -47,6 +47,27 @@ pub enum GuiTask {
     },
 }
 
+impl GuiTask {
+    /// Extracts any `ManagedFontSession` owned by this task so the caller can keep it alive
+    /// outside `catch_unwind` across errors, cancellations, and worker panics.
+    pub fn take_session(&mut self) -> Option<ManagedFontSession> {
+        match self {
+            Self::InspectIndex { .. } | Self::UpdateIndex { .. } => None,
+            Self::SwitchFontRoot { old_session, .. } => Some(std::mem::take(old_session)),
+            Self::LoadSubtitleInputs {
+                current_session, ..
+            }
+            | Self::LoadDirectFontFiles {
+                current_session, ..
+            }
+            | Self::LoadDirectFontArchive {
+                current_session, ..
+            } => Some(std::mem::take(current_session)),
+            Self::UnloadFonts { session } => Some(std::mem::take(session)),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum GuiEvent {
     IndexReady {
@@ -60,21 +81,14 @@ pub enum GuiEvent {
     },
     FontRootSwitched {
         summary: ScanSummary,
-        session: ManagedFontSession,
         unloaded_count: usize,
         unload_error: Option<String>,
     },
     FontsLoaded {
         view: SubtitleLoadView,
-        session: ManagedFontSession,
     },
     FontsUnloaded {
-        session: ManagedFontSession,
-        unloaded_count: usize,
-    },
-    UnloadFailed {
-        session: ManagedFontSession,
-        error: String,
+        summary: UnloadSummary,
     },
     Cancelled,
     Error(String),
@@ -101,6 +115,7 @@ impl WorkerProgress {
 
 pub fn run_task_with_progress_and_cancel<F>(
     task: GuiTask,
+    session_slot: &mut Option<ManagedFontSession>,
     on_progress: F,
     cancel: Arc<AtomicBool>,
 ) -> GuiEvent
@@ -112,9 +127,9 @@ where
         GuiTask::InspectIndex { .. } | GuiTask::UpdateIndex { .. } | GuiTask::SwitchFontRoot { .. }
     );
 
-    match run_task_inner(task, on_progress, &cancel) {
+    match run_task_inner(task, session_slot, on_progress, &cancel) {
         Ok(event) => event,
-        Err(error) if is_index_cancelled(&error) => GuiEvent::Cancelled,
+        Err(error) if is_operation_cancelled(&error) => GuiEvent::Cancelled,
         Err(error) if is_index_task => GuiEvent::IndexFailed {
             error: format!("{error:#}"),
         },
@@ -122,7 +137,12 @@ where
     }
 }
 
-fn run_task_inner<F>(task: GuiTask, mut on_progress: F, cancel: &AtomicBool) -> Result<GuiEvent>
+fn run_task_inner<F>(
+    task: GuiTask,
+    session_slot: &mut Option<ManagedFontSession>,
+    mut on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<GuiEvent>
 where
     F: FnMut(WorkerProgress),
 {
@@ -143,12 +163,13 @@ where
             Ok(GuiEvent::IndexReady { summary })
         }
         GuiTask::SwitchFontRoot {
-            mut old_session,
+            old_session,
             font_root,
             db_path,
         } => {
+            let session = session_slot.get_or_insert(old_session);
             let outcome = service::switch_font_root_with_cancel(
-                &mut old_session,
+                session,
                 &font_root,
                 &db_path,
                 |progress| on_progress(WorkerProgress::Index(progress)),
@@ -156,7 +177,6 @@ where
             )?;
             Ok(GuiEvent::FontRootSwitched {
                 summary: outcome.summary,
-                session: old_session,
                 unloaded_count: outcome.unloaded_count,
                 unload_error: outcome.unload_error,
             })
@@ -166,15 +186,17 @@ where
             font_root,
             db_path,
             options,
-            mut current_session,
+            current_session,
         } => {
-            let outcome = service::resolve_and_load_subtitles_with_progress(
+            let session = session_slot.get_or_insert(current_session);
+            let outcome = service::resolve_and_load_subtitles_with_progress_and_cancel(
                 &inputs,
                 &font_root,
                 &db_path,
                 options,
-                &mut current_session,
+                session,
                 |processed, total| on_progress(WorkerProgress::FontLoad { processed, total }),
+                cancel,
             )?;
             let mut view = SubtitleLoadView::from_resolve_report(
                 outcome.subtitle_count,
@@ -191,62 +213,50 @@ where
                 .collect();
             view.check_warnings = outcome.check_warnings;
 
-            Ok(GuiEvent::FontsLoaded {
-                view,
-                session: current_session,
-            })
+            Ok(GuiEvent::FontsLoaded { view })
         }
         GuiTask::LoadDirectFontFiles {
             paths,
-            mut current_session,
+            current_session,
         } => {
-            let outcome = service::load_direct_font_files_with_progress(
+            let session = session_slot.get_or_insert(current_session);
+            let outcome = service::load_direct_font_files_with_progress_and_cancel(
                 &paths,
-                &mut current_session,
+                session,
                 |processed, total| on_progress(WorkerProgress::FontLoad { processed, total }),
+                cancel,
             )?;
             let mut view = SubtitleLoadView::from_direct_font_load(
                 outcome.loaded_groups,
                 outcome.failed_fonts,
             );
             view.check_warnings = outcome.check_warnings;
-            Ok(GuiEvent::FontsLoaded {
-                view,
-                session: current_session,
-            })
+            Ok(GuiEvent::FontsLoaded { view })
         }
         GuiTask::LoadDirectFontArchive {
             archive_path,
-            mut current_session,
+            current_session,
         } => {
-            let outcome = service::load_direct_font_archive_with_progress(
+            let session = session_slot.get_or_insert(current_session);
+            let outcome = service::load_direct_font_archive_with_progress_and_cancel(
                 &archive_path,
-                &mut current_session,
+                session,
                 |processed, total| on_progress(WorkerProgress::FontLoad { processed, total }),
+                cancel,
             )?;
             let mut view = SubtitleLoadView::from_direct_font_load(
                 outcome.loaded_groups,
                 outcome.failed_fonts,
             );
             view.check_warnings = outcome.check_warnings;
-            Ok(GuiEvent::FontsLoaded {
-                view,
-                session: current_session,
-            })
+            Ok(GuiEvent::FontsLoaded { view })
         }
-        GuiTask::UnloadFonts { mut session } => {
-            match session.unload_all_with_progress(|remaining, total| {
+        GuiTask::UnloadFonts { session: fallback } => {
+            let session = session_slot.get_or_insert(fallback);
+            let summary = session.unload_all_with_progress(|remaining, total| {
                 on_progress(WorkerProgress::FontUnload { remaining, total })
-            }) {
-                Ok(summary) => Ok(GuiEvent::FontsUnloaded {
-                    session,
-                    unloaded_count: summary.unloaded.len(),
-                }),
-                Err(error) => Ok(GuiEvent::UnloadFailed {
-                    session,
-                    error: format!("{error:#}"),
-                }),
-            }
+            });
+            Ok(GuiEvent::FontsUnloaded { summary })
         }
     }
 }
@@ -257,15 +267,15 @@ mod tests {
 
     use super::*;
 
-    fn run_task(task: GuiTask) -> GuiEvent {
-        run_task_with_progress(task, |_| {})
-    }
-
-    fn run_task_with_progress<F>(task: GuiTask, on_progress: F) -> GuiEvent
-    where
-        F: FnMut(WorkerProgress),
-    {
-        run_task_with_progress_and_cancel(task, on_progress, Arc::new(AtomicBool::new(false)))
+    fn run_task(mut task: GuiTask) -> (GuiEvent, Option<ManagedFontSession>) {
+        let mut session = task.take_session();
+        let event = run_task_with_progress_and_cancel(
+            task,
+            &mut session,
+            |_| {},
+            Arc::new(AtomicBool::new(false)),
+        );
+        (event, session)
     }
 
     #[test]
@@ -291,7 +301,7 @@ mod tests {
 
         service::update_or_rebuild_index(&font_root, &db_path, |_| {})?;
 
-        let event = run_task(GuiTask::InspectIndex { font_root, db_path });
+        let (event, _) = run_task(GuiTask::InspectIndex { font_root, db_path });
 
         assert!(matches!(event, GuiEvent::IndexReady { .. }));
         Ok(())
@@ -357,7 +367,7 @@ mod tests {
             writer.finish()?;
         }
 
-        let event = run_task(GuiTask::LoadSubtitleInputs {
+        let (event, _) = run_task(GuiTask::LoadSubtitleInputs {
             inputs: vec![zip_path],
             font_root,
             db_path,
@@ -369,7 +379,7 @@ mod tests {
             current_session: ManagedFontSession::new(),
         });
 
-        let GuiEvent::FontsLoaded { view, .. } = event else {
+        let GuiEvent::FontsLoaded { view } = event else {
             anyhow::bail!("expected FontsLoaded, got {event:?}");
         };
         assert_eq!(view.subtitle_count, 1);
@@ -386,7 +396,8 @@ mod tests {
     }
 
     #[test]
-    fn load_direct_font_archive_validates_loads_and_unloads() -> Result<()> {
+    fn load_direct_font_archive_validates_loads_and_unloads_and_preserves_session_on_error()
+    -> Result<()> {
         use std::io::Write;
 
         let Some(source_font) = first_system_font() else {
@@ -405,21 +416,35 @@ mod tests {
             writer.finish()?;
         }
 
-        let event = run_task(GuiTask::LoadDirectFontArchive {
+        let (event, session_opt) = run_task(GuiTask::LoadDirectFontArchive {
             archive_path: zip_path,
             current_session: ManagedFontSession::new(),
         });
 
-        let GuiEvent::FontsLoaded { view, mut session } = event else {
+        let GuiEvent::FontsLoaded { view } = event else {
             anyhow::bail!("expected FontsLoaded, got {event:?}");
         };
+        let session = session_opt.expect("session returned");
         assert_eq!(view.loaded_local_font_count, 1);
         assert_eq!(view.failed_local_font_count, 0);
         assert_eq!(session.loaded_count(), 1);
 
-        let unload = session.unload_all()?;
+        // Even when a subsequent task fails (e.g. switching to a non-existent font root),
+        // the session slot remains intact and is never dropped or lost.
+        let (err_event, recovered_opt) = run_task(GuiTask::LoadSubtitleInputs {
+            inputs: Vec::new(),
+            font_root: temp_dir.path().join("missing_dir"),
+            db_path: temp_dir.path().join("missing.redb"),
+            options: SubtitleResolveOptions::default(),
+            current_session: session,
+        });
+        assert!(matches!(err_event, GuiEvent::Error(_)));
+        let mut recovered = recovered_opt.expect("session preserved across task error");
+        assert_eq!(recovered.loaded_count(), 1);
+
+        let unload = recovered.unload_all();
         assert_eq!(unload.unloaded.len(), 1);
-        assert_eq!(session.loaded_count(), 0);
+        assert_eq!(recovered.loaded_count(), 0);
         Ok(())
     }
 

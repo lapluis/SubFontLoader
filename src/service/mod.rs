@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::UNIX_EPOCH,
 };
 
@@ -14,16 +14,18 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     font::{self, format_font_revision, style_match::StyleMatchQuality},
+    font_loader::is_font_load_cancelled,
     index::{
-        FontIndex, cached_system_font_library_with, canonicalize_font_root, inspect_existing_index,
-        invalidate_system_font_library as clear_system_font_cache, is_recoverable_index_error,
+        FontIndex, IndexCancelledError, cached_system_font_library_with, canonicalize_font_root,
+        inspect_existing_index, invalidate_system_font_library as clear_system_font_cache,
+        is_recoverable_index_error,
     },
     model::FontSpecRequest,
     scanner,
     subtitle::{self, SubtitleAnalyzeOptions, SubtitleFileError},
 };
 
-use diagnostics::{collect_subtitle_diagnostics, file_label, verify_glyph_coverage};
+use diagnostics::{collect_subtitle_diagnostics, file_label, verify_glyph_coverage_with_cancel};
 
 pub use crate::{
     font_loader::{FailedFont, LoadSummary, LoadedFont, UnloadSummary},
@@ -37,8 +39,20 @@ pub use crate::{
 pub use collation::{
     CollationOptions, CollationOutcome, CollationUnusedFontFile, CollationUsedFontFile,
     collate_subtitles_and_fonts, collate_subtitles_and_fonts_with_progress,
+    collate_subtitles_and_fonts_with_progress_and_cancel,
 };
 pub use session::ManagedFontSession;
+
+pub fn is_operation_cancelled(error: &anyhow::Error) -> bool {
+    is_index_cancelled(error) || is_font_load_cancelled(error)
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IndexCancelledError.into());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckWarningKind {
@@ -183,9 +197,9 @@ where
     F: FnMut(IndexProgress),
 {
     clear_system_font_cache();
-    let loaded_before = session.loaded_count();
-    let unload_error = session.unload_all().err().map(|error| format!("{error:#}"));
-    let unloaded_count = loaded_before.saturating_sub(session.loaded_count());
+    let unload_summary = session.unload_all();
+    let unloaded_count = unload_summary.unloaded.len();
+    let unload_error = format_unload_issues(&unload_summary);
 
     let font_root = canonicalize_font_root(font_root)?;
     let (font_paths, scan_warnings) = scanner::discover_fonts_lossy(&font_root, true);
@@ -203,6 +217,17 @@ where
         unloaded_count,
         unload_error,
     })
+}
+
+fn format_unload_issues(summary: &UnloadSummary) -> Option<String> {
+    let mut parts = Vec::new();
+    for failed in &summary.failed {
+        parts.push(format!("{}: {}", failed.path.display(), failed.error));
+    }
+    if let Some(warning) = &summary.broadcast_warning {
+        parts.push(warning.clone());
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 pub fn ensure_index_ready(font_root: &Path, db_path: &Path) -> Result<()> {
@@ -253,10 +278,35 @@ pub fn resolve_and_load_subtitles_with_progress<F>(
 where
     F: FnMut(usize, usize),
 {
+    resolve_and_load_subtitles_with_progress_and_cancel(
+        inputs,
+        font_root,
+        db_path,
+        options,
+        session,
+        on_progress,
+        &AtomicBool::new(false),
+    )
+}
+
+pub fn resolve_and_load_subtitles_with_progress_and_cancel<F>(
+    inputs: &[PathBuf],
+    font_root: &Path,
+    db_path: &Path,
+    options: SubtitleResolveOptions,
+    session: &mut ManagedFontSession,
+    on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<SubtitleLoadOutcome>
+where
+    F: FnMut(usize, usize),
+{
+    check_cancelled(cancel)?;
     ensure_index_ready(font_root, db_path)?;
 
     let prepared =
         scanner::prepare_subtitle_inputs(inputs).context("failed to prepare subtitle inputs")?;
+    check_cancelled(cancel)?;
     let subtitles = &prepared.paths;
     if subtitles.is_empty() {
         if prepared.warnings.is_empty() {
@@ -274,6 +324,7 @@ where
             skip_zero_duration: options.skip_zero_duration_lines,
         },
     )?;
+    check_cancelled(cancel)?;
 
     let required_alias_count = font_report.required_fonts.len();
     let declared_but_unused_aliases = font_report
@@ -460,12 +511,31 @@ where
     resolve_report.unique_font_paths.sort();
 
     if options.check_missing_glyphs {
-        verify_glyph_coverage(&font_report, &glyph_targets, &mut check_warnings);
+        verify_glyph_coverage_with_cancel(
+            &font_report,
+            &glyph_targets,
+            cancel,
+            &mut check_warnings,
+        )?;
     }
 
     let load_summary = session
-        .load_fonts_with_progress(resolve_report.unique_font_paths.clone(), on_progress)
+        .load_fonts_with_progress_and_cancel(
+            resolve_report.unique_font_paths.clone(),
+            on_progress,
+            cancel,
+        )
         .context("failed to load resolved local fonts")?;
+
+    if let Some(broadcast_warn) = &load_summary.broadcast_warning {
+        check_warnings.push(CheckWarning {
+            kind: CheckWarningKind::InputOrIndex,
+            status: "Broadcast Warning".to_owned(),
+            item: "WM_FONTCHANGE".to_owned(),
+            detail: broadcast_warn.clone(),
+            location: "Windows GDI".to_owned(),
+        });
+    }
 
     Ok(SubtitleLoadOutcome {
         subtitle_count: subtitles.len(),
@@ -495,6 +565,24 @@ pub fn load_direct_font_files_with_progress<F>(
 where
     F: FnMut(usize, usize),
 {
+    load_direct_font_files_with_progress_and_cancel(
+        paths,
+        session,
+        on_progress,
+        &AtomicBool::new(false),
+    )
+}
+
+pub fn load_direct_font_files_with_progress_and_cancel<F>(
+    paths: &[PathBuf],
+    session: &mut ManagedFontSession,
+    on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<DirectFontLoadOutcome>
+where
+    F: FnMut(usize, usize),
+{
+    check_cancelled(cancel)?;
     if paths.is_empty() {
         bail!("no font files were provided");
     }
@@ -513,6 +601,7 @@ where
     let mut check_warnings = Vec::new();
 
     for path in paths {
+        check_cancelled(cancel)?;
         if !path.is_file() || !scanner::is_supported_font(path) {
             failed_fonts.push(FailedFont {
                 path: path.clone(),
@@ -642,8 +731,18 @@ where
     }
 
     let load_summary = session
-        .load_fonts_with_progress(valid_paths, on_progress)
+        .load_fonts_with_progress_and_cancel(valid_paths, on_progress, cancel)
         .context("failed to load font files")?;
+
+    if let Some(broadcast_warn) = &load_summary.broadcast_warning {
+        check_warnings.push(CheckWarning {
+            kind: CheckWarningKind::InputOrIndex,
+            status: "Broadcast Warning".to_owned(),
+            item: "WM_FONTCHANGE".to_owned(),
+            detail: broadcast_warn.clone(),
+            location: "Windows GDI".to_owned(),
+        });
+    }
 
     let loaded_groups = load_summary
         .loaded
@@ -677,10 +776,34 @@ pub fn load_direct_font_archive_with_progress<F>(
 where
     F: FnMut(usize, usize),
 {
-    let prepared = scanner::prepare_direct_font_archive(archive_path)?;
-    let outcome = load_direct_font_files_with_progress(&prepared.paths, session, on_progress)?;
+    load_direct_font_archive_with_progress_and_cancel(
+        archive_path,
+        session,
+        on_progress,
+        &AtomicBool::new(false),
+    )
+}
 
-    if session.loaded_count() > 0 {
+pub fn load_direct_font_archive_with_progress_and_cancel<F>(
+    archive_path: &Path,
+    session: &mut ManagedFontSession,
+    on_progress: F,
+    cancel: &AtomicBool,
+) -> Result<DirectFontLoadOutcome>
+where
+    F: FnMut(usize, usize),
+{
+    check_cancelled(cancel)?;
+    let before_count = session.loaded_count();
+    let prepared = scanner::prepare_direct_font_archive(archive_path)?;
+    let outcome = load_direct_font_files_with_progress_and_cancel(
+        &prepared.paths,
+        session,
+        on_progress,
+        cancel,
+    )?;
+
+    if session.loaded_count() > before_count {
         session.attach_extractions(prepared.extractions);
     }
 
@@ -825,7 +948,8 @@ mod tests {
                 .any(|w| w.kind == CheckWarningKind::FontCompatibility)
         );
 
-        session.unload_all()?;
+        let unload = session.unload_all();
+        assert!(unload.failed.is_empty());
         Ok(())
     }
 

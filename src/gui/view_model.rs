@@ -659,6 +659,7 @@ mod tests {
         let load_summary = LoadSummary {
             loaded: vec![LoadedFont { path: loaded_path }],
             failed: Vec::new(),
+            ..Default::default()
         };
 
         let view = SubtitleLoadView::from_resolve_report(
@@ -722,6 +723,7 @@ mod tests {
                 path: failed_path,
                 error: "failed to add font resource".to_owned(),
             }],
+            ..Default::default()
         };
 
         let rendered = SubtitleLoadView::from_resolve_report(
@@ -789,6 +791,7 @@ mod tests {
                 path: failed_path,
                 error: "line 1\nline 2".to_owned(),
             }],
+            ..Default::default()
         };
 
         let mut view = SubtitleLoadView::from_resolve_report(

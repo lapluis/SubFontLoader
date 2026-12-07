@@ -17,7 +17,7 @@ env:
 
 jobs:
   quality:
-    name: Format, test, and lint
+    name: Format, test, and lint (x64)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -45,6 +45,43 @@ jobs:
 
       - name: Run Clippy (all features)
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  msrv:
+    name: Check MSRV (1.93)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.93
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check MSRV compilation
+        run: cargo check --locked --all-targets --all-features
+
+  test-arm64:
+    name: Test (ARM64)
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked --all-targets
+
+      - name: Run tests (all features)
+        run: cargo test --locked --all-targets --all-features
 
   check-release-tag:
     name: Check for release tag
@@ -76,7 +113,7 @@ jobs:
           fi
 
   build:
-    needs: [quality, check-release-tag]
+    needs: [quality, msrv, test-arm64, check-release-tag]
     if: needs.check-release-tag.outputs.should_build == 'true'
     uses: ./.github/workflows/_build.yml
     with:
@@ -84,7 +121,7 @@ jobs:
       release_tag: ""
 
   build-checker:
-    needs: [quality, check-release-tag]
+    needs: [quality, msrv, test-arm64, check-release-tag]
     if: needs.check-release-tag.outputs.should_build == 'true'
     uses: ./.github/workflows/_build.yml
     with:

@@ -1,11 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+use anyhow::Result;
 
 use crate::{
     font::glyphs::{FaceGlyphCheck, GlyphCoverageChecker},
-    index::{IndexQuerySession, SystemFontLibrary},
+    index::{IndexCancelledError, IndexQuerySession, SystemFontLibrary},
     model::{FontSpecRequest, normalize_font_name},
     subtitle::{
         self, RealStyleLookup, SubtitleWarning, SubtitleWarningKind, check_hardcoded_style_suffix,
@@ -120,27 +123,32 @@ fn subtitle_warning_to_check_warning(path: &Path, warn: &SubtitleWarning) -> Che
 
 type CharFileLinesMap = BTreeMap<char, BTreeMap<PathBuf, BTreeSet<usize>>>;
 
-pub(super) fn verify_glyph_coverage(
+pub(super) fn verify_glyph_coverage_with_cancel(
     report: &subtitle::SubtitleFontReport,
     targets: &[(FontSpecRequest, PathBuf, u32, String)],
+    cancel: &AtomicBool,
     out: &mut Vec<CheckWarning>,
-) {
+) -> Result<()> {
     let mut checker = GlyphCoverageChecker::new();
-    verify_glyph_coverage_with_checker(report, targets, &mut checker, out);
+    verify_glyph_coverage_with_checker_and_cancel(report, targets, &mut checker, cancel, out)
 }
 
-pub(super) fn verify_glyph_coverage_with_checker(
+pub(super) fn verify_glyph_coverage_with_checker_and_cancel(
     report: &subtitle::SubtitleFontReport,
     targets: &[(FontSpecRequest, PathBuf, u32, String)],
     checker: &mut GlyphCoverageChecker,
+    cancel: &AtomicBool,
     out: &mut Vec<CheckWarning>,
-) {
+) -> Result<()> {
     // Aggregate missing characters per font name across its specs: font_name -> char -> sub_path -> lines
     let mut missing_by_font: BTreeMap<String, (PathBuf, CharFileLinesMap)> = BTreeMap::new();
     let mut no_cmap_fonts = BTreeSet::<String>::new();
     let mut read_failed_fonts = HashSet::<(String, PathBuf)>::new();
 
     for (spec, font_path, face_index, display_name) in targets {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(IndexCancelledError.into());
+        }
         let Some(char_locs) = report.spec_char_locations.get(spec) else {
             continue;
         };
@@ -239,6 +247,7 @@ pub(super) fn verify_glyph_coverage_with_checker(
             location: font_path.display().to_string(),
         });
     }
+    Ok(())
 }
 
 fn format_sub_location(path: &Path, line: Option<usize>) -> String {

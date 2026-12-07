@@ -4,6 +4,7 @@ pub mod collation;
 mod commands;
 mod config;
 mod dialogs;
+mod dispatch;
 mod layout;
 mod state;
 mod view_model;

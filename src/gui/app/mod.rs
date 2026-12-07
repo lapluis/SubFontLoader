@@ -4,7 +4,10 @@ mod render;
 use std::{
     env,
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +21,7 @@ use super::{
     commands,
     config::GuiConfig,
     dialogs,
+    dispatch::{UiDispatcher, panic_message},
     layout::{
         WINDOW_SIZE, WORKSPACE_TOP_Y, button, check_box, filter_button, label, window_ex_style,
         window_style,
@@ -26,6 +30,8 @@ use super::{
     view_model::{ResultFilter, RowKind, collapse_single_line},
     worker::{self, GuiEvent, GuiTask, WorkerProgress},
 };
+
+type WorkerSessionCell = Arc<Mutex<Option<ManagedFontSession>>>;
 
 pub fn run() -> Result<()> {
     let exe_path = env::current_exe().context("failed to locate current executable")?;
@@ -49,8 +55,14 @@ pub fn run() -> Result<()> {
         }
     };
 
-    if !config_path.exists() {
-        config.save(&config_path)?;
+    let mut startup_notice = None;
+    if !config_path.exists()
+        && let Err(error) = config.save(&config_path)
+    {
+        startup_notice = Some((
+            RowKind::Warning,
+            format!("Could not create config file (using in-memory defaults): {error}"),
+        ));
     }
 
     let startup_inputs = env::args_os()
@@ -59,7 +71,9 @@ pub fn run() -> Result<()> {
         .collect::<Vec<_>>();
     let _com_guard =
         w::CoInitializeEx(co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE)?;
-    let state = Arc::new(Mutex::new(AppState::new(config, config_path, &exe_dir)));
+    let mut initial_state = AppState::new(config, config_path, &exe_dir);
+    initial_state.last_notice = startup_notice;
+    let state = Arc::new(Mutex::new(initial_state));
 
     MainWindow::create_and_run(state, startup_inputs).map_err(|error| anyhow::anyhow!(error))?;
     Ok(())
@@ -73,6 +87,7 @@ pub fn show_startup_error(message: &str) {
 #[derive(Clone)]
 pub(super) struct MainWindow {
     pub(super) wnd: gui::WindowMain,
+    pub(super) dispatcher: UiDispatcher,
     pub(super) font_root_edit: gui::Edit,
     pub(super) change_dir_btn: gui::Button,
     pub(super) update_btn: gui::Button,
@@ -96,6 +111,7 @@ pub(super) struct MainWindow {
     pub(super) status_bar: gui::StatusBar,
     pub(super) row_kinds: Arc<Mutex<Vec<RowKind>>>,
     pub(super) active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub(super) active_worker: Arc<Mutex<Option<thread::JoinHandle<WorkerSessionCell>>>>,
 }
 
 impl MainWindow {
@@ -120,6 +136,7 @@ impl MainWindow {
             ex_style: window_ex_style(),
             ..Default::default()
         });
+        let dispatcher = UiDispatcher::new(wnd.clone());
 
         let _font_lbl = label(&wnd, commands::LBL_FONT_LIBRARY, 16, 18, 82);
         let font_root_edit = gui::Edit::new(
@@ -288,6 +305,7 @@ impl MainWindow {
 
         let app = Self {
             wnd,
+            dispatcher,
             font_root_edit,
             change_dir_btn,
             update_btn,
@@ -311,31 +329,65 @@ impl MainWindow {
             status_bar,
             row_kinds: Arc::new(Mutex::new(Vec::new())),
             active_cancel: Arc::new(Mutex::new(None)),
+            active_worker: Arc::new(Mutex::new(None)),
         };
 
-        app.events(state, startup_inputs);
-        app.wnd.run_main(None)
+        app.dispatcher.bind();
+        app.events(Arc::clone(&state), startup_inputs);
+        let exit_code = app.wnd.run_main(None);
+        app.shutdown(&state);
+        exit_code
+    }
+
+    fn shutdown(&self, state: &Arc<Mutex<AppState>>) {
+        self.dispatcher.close();
+        if let Some(cancel) = self.active_cancel.lock().unwrap().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.active_worker.lock().unwrap().take()
+            && let Ok(cell) = handle.join()
+            && let Some(recovered) = cell.lock().unwrap().take()
+        {
+            state.lock().unwrap().font_session = Some(recovered);
+        }
+
+        let active_session = state.lock().unwrap().font_session.take();
+        if let Some(mut session) = active_session {
+            let _ = session.unload_all();
+        }
     }
 
     pub(super) fn spawn_worker(
         &self,
         state: Arc<Mutex<AppState>>,
-        task: GuiTask,
+        mut task: GuiTask,
         startup_inputs: Option<Vec<PathBuf>>,
     ) {
-        let dispatcher = self.wnd.clone();
+        if let Some(previous) = self.active_worker.lock().unwrap().take()
+            && let Ok(cell) = previous.join()
+            && let Some(recovered) = cell.lock().unwrap().take()
+        {
+            state.lock().unwrap().font_session.get_or_insert(recovered);
+        }
+
+        let dispatcher = self.dispatcher.clone();
         let app = self.clone();
-        let progress_dispatcher = self.wnd.clone();
+        let progress_dispatcher = self.dispatcher.clone();
         let progress_app = self.clone();
         let progress_state = Arc::clone(&state);
         let cancel = Arc::new(AtomicBool::new(false));
         *self.active_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
 
-        thread::spawn(move || {
+        // Extract `ManagedFontSession` BEFORE `catch_unwind` so errors, cancellations, and panics
+        // never drop or leak an active GDI font session.
+        let mut session = task.take_session();
+
+        let handle = thread::spawn(move || {
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 worker::run_task_with_progress_and_cancel(
                     task,
+                    &mut session,
                     |progress| {
                         let is_boundary = progress.is_boundary();
                         if !is_boundary && last_emit.elapsed() < Duration::from_millis(50) {
@@ -345,7 +397,7 @@ impl MainWindow {
 
                         let app_for_ui = progress_app.clone();
                         let state_for_ui = Arc::clone(&progress_state);
-                        progress_dispatcher.run_ui_thread(move || {
+                        progress_dispatcher.post(move || {
                             let mut state = state_for_ui.lock().unwrap();
                             if state.is_busy {
                                 match progress {
@@ -384,26 +436,41 @@ impl MainWindow {
                 ))
             });
 
-            dispatcher.run_ui_thread(move || {
-                app.apply_event(Arc::clone(&state), event, startup_inputs)?;
-                Ok(())
-            });
+            let session_cell: WorkerSessionCell = Arc::new(Mutex::new(session));
+            if !dispatcher.is_closed() {
+                let session_for_ui = Arc::clone(&session_cell);
+                let state_for_ui = Arc::clone(&state);
+                dispatcher.post(move || {
+                    let recovered = session_for_ui.lock().unwrap().take();
+                    app.apply_event(state_for_ui, event, recovered, startup_inputs)?;
+                    Ok(())
+                });
+            }
+            session_cell
         });
+
+        *self.active_worker.lock().unwrap() = Some(handle);
     }
 
     fn apply_event(
         &self,
         state: Arc<Mutex<AppState>>,
         event: GuiEvent,
+        recovered_session: Option<ManagedFontSession>,
         startup_inputs: Option<Vec<PathBuf>>,
     ) -> w::AnyResult<()> {
         *self.active_cancel.lock().unwrap() = None;
         let mut auto_load = None;
-        let mut error_dialog = None;
+        let mut message_dialog = None;
 
         {
             let mut state = state.lock().unwrap();
             state.is_busy = false;
+            if let Some(session) = recovered_session {
+                state.font_session = Some(session);
+            } else if state.font_session.is_none() {
+                state.font_session = Some(ManagedFontSession::new());
+            }
 
             match event {
                 GuiEvent::IndexReady { summary } => {
@@ -432,7 +499,6 @@ impl MainWindow {
                 }
                 GuiEvent::IndexUnavailable { inspection } => {
                     state.index_status = IndexStatus::from_inspection(inspection);
-                    state.last_notice = None;
                     if let Some(inputs) = startup_inputs
                         && !inputs.is_empty()
                         && matches!(
@@ -445,18 +511,24 @@ impl MainWindow {
                 }
                 GuiEvent::FontRootSwitched {
                     summary,
-                    session,
                     unloaded_count,
                     unload_error,
                 } => {
-                    let remaining = session.loaded_count();
-                    state.font_session = Some(session);
+                    state.font_root = summary.root.clone();
+                    state.config.font_root = summary.root.to_string_lossy().into_owned();
+                    if let Err(error) = state.config.save(&state.config_path) {
+                        message_dialog = Some(format!(
+                            "Font directory switched, but failed to save config:\r\n{error:#}"
+                        ));
+                    }
+
+                    let remaining = state.loaded_font_count();
                     state.index_status = IndexStatus::from_summary(&summary);
 
                     let mut report =
                         format!("Font directory switched.\r\nUnloaded fonts: {unloaded_count}");
                     if let Some(error) = &unload_error {
-                        report.push_str(&format!("\r\nUnload error: {error}"));
+                        report.push_str(&format!("\r\nUnload issue: {error}"));
                     }
 
                     if remaining > 0 {
@@ -469,7 +541,7 @@ impl MainWindow {
                     } else {
                         state.load_status = LoadStatus::Idle;
                         let notice_kind = if unload_error.is_some() {
-                            RowKind::Failed
+                            RowKind::Warning
                         } else {
                             RowKind::Info
                         };
@@ -478,65 +550,66 @@ impl MainWindow {
 
                     let _ = self.set_report_text(&report);
                 }
-                GuiEvent::FontsLoaded { view, session } => {
+                GuiEvent::FontsLoaded { view } => {
                     let rendered = view.render_text();
-                    state.font_session = Some(session);
                     state.active_filter = ResultFilter::All;
                     state.last_notice = None;
                     state.load_status = LoadStatus::Loaded(view);
                     let _ = self.set_report_text(&rendered);
                 }
-                GuiEvent::FontsUnloaded {
-                    session,
-                    unloaded_count,
-                } => {
-                    let remaining = session.loaded_count();
-                    state.font_session = Some(session);
+                GuiEvent::FontsUnloaded { summary } => {
+                    let unloaded_count = summary.unloaded.len();
+                    let remaining = state.loaded_font_count();
 
                     if remaining == 0 {
                         state.load_status = LoadStatus::Idle;
                         state.progress = None;
-                        let message = format!("Unloaded {unloaded_count} font(s)");
-                        state.last_notice = Some((RowKind::Info, message.clone()));
-                        let _ = self.set_report_text(&message);
+                        if let Some(warning) = &summary.broadcast_warning {
+                            let message = format!("Unloaded {unloaded_count} font(s) ({warning})");
+                            state.last_notice = Some((RowKind::Warning, message.clone()));
+                            let _ = self.set_report_text(&message);
+                        } else {
+                            let message = format!("Unloaded {unloaded_count} font(s)");
+                            state.last_notice = Some((RowKind::Info, message.clone()));
+                            let _ = self.set_report_text(&message);
+                        }
                     } else {
                         state.set_progress(remaining, remaining + unloaded_count);
+                        let details = summary
+                            .failed
+                            .iter()
+                            .map(|f| format!("- {}: {}", f.path.display(), f.error))
+                            .collect::<Vec<_>>()
+                            .join("\r\n");
                         let message = format!(
                             "{remaining} font(s) could not be unloaded; press Unload Fonts to retry"
                         );
                         state.load_status = LoadStatus::UnloadFailed(message.clone());
                         state.last_notice = Some((RowKind::Failed, message.clone()));
-                        let _ = self.set_report_text(&format!(
-                            "Unloaded fonts: {unloaded_count}\r\n{message}"
-                        ));
+                        let mut report = format!("Unloaded fonts: {unloaded_count}\r\n{message}");
+                        if !details.is_empty() {
+                            report.push_str(&format!("\r\n\r\n{details}"));
+                        }
+                        if let Some(warning) = &summary.broadcast_warning {
+                            report.push_str(&format!("\r\n{warning}"));
+                        }
+                        let _ = self.set_report_text(&report);
                     }
-                }
-                GuiEvent::UnloadFailed { session, error } => {
-                    let remaining = session.loaded_count();
-                    state.font_session = Some(session);
-                    state.sync_idle_progress();
-
-                    let message = if remaining > 0 {
-                        format!(
-                            "{error}; {remaining} font(s) remain loaded; press Unload Fonts to retry"
-                        )
-                    } else {
-                        format!("{error}; all fonts were removed from the session")
-                    };
-                    state.load_status = LoadStatus::UnloadFailed(message.clone());
-                    state.last_notice = Some((RowKind::Failed, message.clone()));
-                    let _ = self.set_report_text(&format!("Failed to unload fonts: {message}"));
                 }
                 GuiEvent::Cancelled => {
                     if matches!(
                         state.index_status,
                         IndexStatus::Building { .. } | IndexStatus::Updating { .. }
                     ) {
-                        state.index_status =
-                            IndexStatus::Failed("Index operation cancelled".to_owned());
+                        state.index_status = IndexStatus::Failed("Operation cancelled".to_owned());
                     }
-                    state.last_notice =
-                        Some((RowKind::Info, "Index operation cancelled".to_owned()));
+                    if matches!(
+                        state.load_status,
+                        LoadStatus::AnalyzingSubtitles | LoadStatus::LoadingFonts
+                    ) {
+                        state.load_status = LoadStatus::Idle;
+                    }
+                    state.last_notice = Some((RowKind::Info, "Operation cancelled".to_owned()));
                 }
                 GuiEvent::Error(error) => {
                     if matches!(
@@ -547,10 +620,7 @@ impl MainWindow {
                     }
                     state.load_status = LoadStatus::Failed(error.clone());
                     state.last_notice = Some((RowKind::Failed, error.clone()));
-                    state
-                        .font_session
-                        .get_or_insert_with(ManagedFontSession::new);
-                    error_dialog = Some(error);
+                    message_dialog = Some(error);
                 }
             }
 
@@ -561,8 +631,8 @@ impl MainWindow {
             self.update_ui(&mut state);
         }
 
-        if let Some(error) = error_dialog {
-            dialogs::show_message(self.wnd.hwnd(), &error);
+        if let Some(message) = message_dialog {
+            dialogs::show_message(self.wnd.hwnd(), &message);
         }
 
         if let Some(inputs) = auto_load {
@@ -586,29 +656,5 @@ pub(super) fn make_update_task(state: &Arc<Mutex<AppState>>) -> GuiTask {
     GuiTask::UpdateIndex {
         font_root: state.font_root.clone(),
         db_path: state.db_path.clone(),
-    }
-}
-
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic payload".to_owned()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::panic_message;
-
-    #[test]
-    fn panic_message_reads_common_payloads() {
-        let str_payload: Box<dyn std::any::Any + Send> = Box::new("boom");
-        let string_payload: Box<dyn std::any::Any + Send> = Box::new("message".to_owned());
-
-        assert_eq!(panic_message(str_payload.as_ref()), "boom");
-        assert_eq!(panic_message(string_payload.as_ref()), "message");
     }
 }
