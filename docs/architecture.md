@@ -1,5 +1,7 @@
 # Architecture & Module Structure
 
+> For user-facing features, usage, configuration, and build instructions, see [README.md](../README.md). For subtitle checking and diagnostic rules, see [diagnostics.md](diagnostics.md).
+
 The crate provides two native Windows applications. **SubFontLoader** resolves and temporarily registers fonts for playback. **SubFontChecker** checks whether the font files supplied with a set of subtitles cover their font requirements.
 
 `cargo run` starts SubFontLoader. Use `cargo run --features collation --bin SubFontChecker` to start the checker. The `collation` feature enables the checker binary and its GUI module. The library exposes the collation service in default builds as well.
@@ -106,7 +108,7 @@ The checker resolves each subtitle font request against the files supplied for t
 src/
 ├── lib.rs                  # Public crate facade and architecture boundary tests
 ├── main.rs                 # Native Windows GUI launcher (`SubFontLoader.exe`)
-├── bin/sub_font_checker.rs  # SubFontChecker launcher (requires the collation feature)
+├── bin/sub_font_checker.rs # SubFontChecker launcher (requires the collation feature)
 ├── model.rs                # Shared value types (WeightRequest, FontSpecRequest) and normalize_font_name
 ├── archive.rs              # Safe ZIP/7z/RAR extraction with path-traversal checks and size budgets
 ├── scanner/
