@@ -9,6 +9,7 @@ pub struct AssDocument {
     pub embedded_items: Vec<(usize, String)>,
     pub has_embedded_fonts_section: bool,
     pub has_embedded_graphics_section: bool,
+    pub extra_sections: Vec<(usize, String)>,
     pub styles: Vec<AssStyle>,
     pub dialogues: Vec<AssDialogue>,
     pub syntax_warnings: Vec<SubtitleWarning>,
@@ -72,8 +73,13 @@ pub fn parse_ass(text: &str) -> AssDocument {
         let line_no = idx + 1;
         let trimmed = line.trim();
 
-        if let Some(next_section) = parse_section(trimmed) {
+        if let Some((next_section, raw_section_name)) = parse_section(trimmed) {
             section = next_section;
+            if !is_core_ass_section(raw_section_name) {
+                document
+                    .extra_sections
+                    .push((line_no, raw_section_name.to_owned()));
+            }
             match section {
                 Section::Fonts => document.has_embedded_fonts_section = true,
                 Section::Graphics => document.has_embedded_graphics_section = true,
@@ -173,24 +179,32 @@ pub fn parse_ass(text: &str) -> AssDocument {
     document
 }
 
-fn parse_section(line: &str) -> Option<Section> {
+fn is_core_ass_section(section: &str) -> bool {
+    section.eq_ignore_ascii_case("Script Info")
+        || section.eq_ignore_ascii_case("V4+ Styles")
+        || section.eq_ignore_ascii_case("Events")
+}
+
+fn parse_section(line: &str) -> Option<(Section, &str)> {
     let section = line.strip_prefix('[')?.strip_suffix(']')?.trim();
 
-    if section.eq_ignore_ascii_case("Script Info") {
-        Some(Section::ScriptInfo)
+    let kind = if section.eq_ignore_ascii_case("Script Info") {
+        Section::ScriptInfo
     } else if section.eq_ignore_ascii_case("V4+ Styles")
         || section.eq_ignore_ascii_case("V4 Styles")
     {
-        Some(Section::Styles)
+        Section::Styles
     } else if section.eq_ignore_ascii_case("Events") {
-        Some(Section::Events)
+        Section::Events
     } else if section.eq_ignore_ascii_case("Fonts") {
-        Some(Section::Fonts)
+        Section::Fonts
     } else if section.eq_ignore_ascii_case("Graphics") {
-        Some(Section::Graphics)
+        Section::Graphics
     } else {
-        Some(Section::Other)
-    }
+        Section::Other
+    };
+
+    Some((kind, section))
 }
 
 fn parse_style_format(rest: &str) -> Option<StyleFormat> {
@@ -512,5 +526,32 @@ mod tests {
         assert_eq!(doc.dialogues.len(), 1);
         // Warnings: Style before Format, illegal Encoding 999, Dialogue before Format
         assert_eq!(doc.syntax_warnings.len(), 3);
+        assert_eq!(doc.extra_sections, vec![(9, "Fonts".to_owned())]);
+    }
+
+    #[test]
+    fn records_extra_sections_outside_core_ass_sections() {
+        let doc = parse_ass(concat!(
+            "[Script Info]\n",
+            "Title: Demo\n",
+            "[Aegisub Project Garbage]\n",
+            "Last Style Storage: Default\n",
+            "[v4+ styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default, Arial\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Default, Hello\n",
+            "[Aegisub Extradata]\n",
+            "Data: 1,a,b\n",
+        ));
+
+        assert_eq!(
+            doc.extra_sections,
+            vec![
+                (3, "Aegisub Project Garbage".to_owned()),
+                (11, "Aegisub Extradata".to_owned()),
+            ]
+        );
     }
 }

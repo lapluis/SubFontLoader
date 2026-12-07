@@ -50,6 +50,7 @@ pub enum CheckWarningKind {
     AssSyntax,
     TagResidue,
     SubsetOrEmbedded,
+    ExtraSection,
     InputOrIndex,
 }
 
@@ -254,6 +255,7 @@ where
         subtitles,
         SubtitleAnalyzeOptions {
             skip_zero_duration: options.skip_zero_duration_lines,
+            warn_extra_sections: false,
         },
     )?;
 

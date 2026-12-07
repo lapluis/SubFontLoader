@@ -103,6 +103,7 @@ fn subtitle_warning_to_check_warning(path: &Path, warn: &SubtitleWarning) -> Che
         SubtitleWarningKind::SubsetComment | SubtitleWarningKind::EmbeddedSection => {
             CheckWarningKind::SubsetOrEmbedded
         }
+        SubtitleWarningKind::ExtraSection => CheckWarningKind::ExtraSection,
         SubtitleWarningKind::FontSuffixAntiPattern => CheckWarningKind::FontSuffix,
         SubtitleWarningKind::FontCompatibility => CheckWarningKind::FontCompatibility,
     };

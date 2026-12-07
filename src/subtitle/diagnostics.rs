@@ -5,6 +5,7 @@ pub enum SubtitleWarningKind {
     TagResidue,
     SubsetComment,
     EmbeddedSection,
+    ExtraSection,
     FontSuffixAntiPattern,
     FontCompatibility,
 }
@@ -17,6 +18,7 @@ impl SubtitleWarningKind {
             Self::TagResidue => "Tag Residue",
             Self::SubsetComment => "Font Subset",
             Self::EmbeddedSection => "Embedded Fonts",
+            Self::ExtraSection => "Extra Section",
             Self::FontSuffixAntiPattern => "Font Suffix",
             Self::FontCompatibility => "Font Compat",
         }

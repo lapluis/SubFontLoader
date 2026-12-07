@@ -93,6 +93,7 @@ where
         &prepared.subtitles,
         SubtitleAnalyzeOptions {
             skip_zero_duration: options.skip_zero_duration_lines,
+            warn_extra_sections: true,
         },
     )?;
 
@@ -751,6 +752,44 @@ mod tests {
             "release.zip/Fonts/Extra.ttf"
         );
         assert!(outcome.missing_aliases.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn collate_warns_on_sections_outside_core_ass_sections() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let sub_path = temp_dir.path().join("extra_sections.ass");
+        fs::write(
+            &sub_path,
+            concat!(
+                "[Script Info]\n",
+                "Title: Extra Sections Test\n",
+                "[Aegisub Project Garbage]\n",
+                "Last Style Storage: Default\n",
+                "[V4+ Styles]\n",
+                "Format: Name, Fontname\n",
+                "Style: Default,Arial\n",
+                "[Events]\n",
+                "Format: Start, End, Style, Text\n",
+                "Dialogue: 0:00:01.00,0:00:02.00,Default,Hi\n",
+                "[Aegisub Extradata]\n",
+                "Data: 1,a,b\n",
+            ),
+        )?;
+
+        let outcome = collate_subtitles_and_fonts(&[sub_path], CollationOptions::default())?;
+        let extra_warnings: Vec<_> = outcome
+            .check_warnings
+            .iter()
+            .filter(|w| w.kind == CheckWarningKind::ExtraSection)
+            .collect();
+        assert_eq!(extra_warnings.len(), 2);
+        assert_eq!(extra_warnings[0].status, "Extra Section");
+        assert_eq!(extra_warnings[0].item, "[Aegisub Project Garbage]");
+        assert!(extra_warnings[0].location.ends_with("#3"));
+        assert_eq!(extra_warnings[1].status, "Extra Section");
+        assert_eq!(extra_warnings[1].item, "[Aegisub Extradata]");
+        assert!(extra_warnings[1].location.ends_with("#11"));
         Ok(())
     }
 }

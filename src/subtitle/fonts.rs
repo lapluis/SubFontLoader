@@ -17,12 +17,14 @@ use super::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubtitleAnalyzeOptions {
     pub skip_zero_duration: bool,
+    pub warn_extra_sections: bool,
 }
 
 impl Default for SubtitleAnalyzeOptions {
     fn default() -> Self {
         Self {
             skip_zero_duration: true,
+            warn_extra_sections: false,
         }
     }
 }
@@ -137,6 +139,20 @@ pub fn analyze_ass_text_with_options(
             item: "[Fonts]".to_owned(),
             message: detail,
         });
+    }
+
+    if options.warn_extra_sections {
+        for (line, section_name) in &document.extra_sections {
+            let display_section = format!("[{section_name}]");
+            usage.warnings.push(SubtitleWarning {
+                kind: SubtitleWarningKind::ExtraSection,
+                line: Some(*line),
+                item: display_section.clone(),
+                message: format!(
+                    "Subtitle contains extra section '{display_section}' outside [Script Info], [V4+ Styles], and [Events]"
+                ),
+            });
+        }
     }
 
     let mut style_defs = BTreeMap::<String, StyleFontDef>::new();
@@ -1237,5 +1253,49 @@ mod tests {
                 .iter()
                 .any(|w| w.kind == SubtitleWarningKind::TagResidue && w.line == Some(8))
         );
+    }
+
+    #[test]
+    fn warns_extra_sections_only_when_enabled() {
+        let script = concat!(
+            "[Script Info]\n",
+            "Title: Test\n",
+            "[Aegisub Project Garbage]\n",
+            "Video File: sample.mkv\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname\n",
+            "Style: Default,Arial\n",
+            "[Events]\n",
+            "Format: Style, Text\n",
+            "Dialogue: Default,Hello\n",
+            "[Aegisub Extradata]\n",
+            "Data: 1,a,b\n",
+        );
+
+        let default_usage = analyze_ass_text(script);
+        assert!(
+            !default_usage
+                .warnings
+                .iter()
+                .any(|w| w.kind == SubtitleWarningKind::ExtraSection)
+        );
+
+        let checked_usage = analyze_ass_text_with_options(
+            script,
+            SubtitleAnalyzeOptions {
+                skip_zero_duration: true,
+                warn_extra_sections: true,
+            },
+        );
+        let extra_warnings: Vec<_> = checked_usage
+            .warnings
+            .iter()
+            .filter(|w| w.kind == SubtitleWarningKind::ExtraSection)
+            .collect();
+        assert_eq!(extra_warnings.len(), 2);
+        assert_eq!(extra_warnings[0].line, Some(3));
+        assert_eq!(extra_warnings[0].item, "[Aegisub Project Garbage]");
+        assert_eq!(extra_warnings[1].line, Some(11));
+        assert_eq!(extra_warnings[1].item, "[Aegisub Extradata]");
     }
 }
