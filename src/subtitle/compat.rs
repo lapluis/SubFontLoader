@@ -1,8 +1,14 @@
-use std::{collections::HashMap, sync::OnceLock};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
 
 use crate::model::normalize_font_name;
 
-use super::diagnostics::{SubtitleWarning, SubtitleWarningKind};
+use super::{
+    contains_ci_ascii,
+    diagnostics::{SubtitleWarning, SubtitleWarningKind},
+};
 
 pub trait RealStyleLookup {
     fn has_real_style(&self, base_family: &str, need_bold: bool, need_italic: bool) -> bool;
@@ -472,24 +478,45 @@ fn illegal_explicit_regular_base(font_name: &str) -> Option<&'static str> {
     map.get(&normalize_font_name(font_name)).copied()
 }
 
+fn builtin_real_style_set(need_bold: bool, need_italic: bool) -> &'static HashSet<String> {
+    static BOLD_ITALIC: OnceLock<HashSet<String>> = OnceLock::new();
+    static BOLD: OnceLock<HashSet<String>> = OnceLock::new();
+    static ITALIC: OnceLock<HashSet<String>> = OnceLock::new();
+
+    match (need_bold, need_italic) {
+        (true, true) => BOLD_ITALIC.get_or_init(|| {
+            BUILTIN_REAL_BOLD_ITALIC_FAMILIES
+                .iter()
+                .map(|item| normalize_font_name(item))
+                .collect()
+        }),
+        (true, false) => BOLD.get_or_init(|| {
+            BUILTIN_REAL_BOLD_FAMILIES
+                .iter()
+                .map(|item| normalize_font_name(item))
+                .collect()
+        }),
+        _ => ITALIC.get_or_init(|| {
+            BUILTIN_REAL_ITALIC_FAMILIES
+                .iter()
+                .map(|item| normalize_font_name(item))
+                .collect()
+        }),
+    }
+}
+
 pub fn check_hardcoded_style_suffix(
     font_name: &str,
     dynamic_lookup: Option<&dyn RealStyleLookup>,
 ) -> Option<(&'static str, String, &'static str)> {
-    const SUFFIX_RULES: &[(&str, &[&str], bool, bool, &str)] = &[
-        (
-            " Bold Italic",
-            BUILTIN_REAL_BOLD_ITALIC_FAMILIES,
-            true,
-            true,
-            "\\b1\\i1",
-        ),
-        (" Bold", BUILTIN_REAL_BOLD_FAMILIES, true, false, "\\b1"),
-        (" Italic", BUILTIN_REAL_ITALIC_FAMILIES, false, true, "\\i1"),
+    const SUFFIX_RULES: &[(&str, bool, bool, &str)] = &[
+        (" Bold Italic", true, true, "\\b1\\i1"),
+        (" Bold", true, false, "\\b1"),
+        (" Italic", false, true, "\\i1"),
     ];
 
     let trimmed = font_name.trim();
-    for &(suffix, builtin_set, need_bold, need_italic, tag_hint) in SUFFIX_RULES {
+    for &(suffix, need_bold, need_italic, tag_hint) in SUFFIX_RULES {
         let Some(prefix_len) = trimmed.len().checked_sub(suffix.len()) else {
             continue;
         };
@@ -505,9 +532,7 @@ pub fn check_hardcoded_style_suffix(
             return None;
         }
         let base_norm = normalize_font_name(base);
-        let in_builtin = builtin_set
-            .iter()
-            .any(|item| normalize_font_name(item) == base_norm);
+        let in_builtin = builtin_real_style_set(need_bold, need_italic).contains(&base_norm);
         let in_dynamic = dynamic_lookup
             .is_some_and(|lookup| lookup.has_real_style(base, need_bold, need_italic));
 
@@ -594,16 +619,6 @@ fn eq_ci_utf8(left: &str, right: &str) -> bool {
     } else {
         left.to_lowercase() == right.to_lowercase()
     }
-}
-
-fn contains_ci_ascii(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 #[cfg(test)]

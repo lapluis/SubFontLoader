@@ -222,7 +222,9 @@ fn decode_best_legacy_cjk(bytes: &[u8]) -> Option<String> {
 
 fn score_legacy_cjk_candidate(encoding: &'static Encoding, text: &str) -> i64 {
     let mut score = 0i64;
-    let mut buf = [0u8; 4];
+    let mut utf8_buf = [0u8; 4];
+    let mut enc_buf = [0u8; 8];
+    let mut encoder = encoding.new_encoder();
 
     for ch in text.chars() {
         if ch.is_ascii() {
@@ -260,98 +262,150 @@ fn score_legacy_cjk_candidate(encoding: &'static Encoding, text: &str) -> i64 {
             );
 
         if encoding == GB18030 {
-            let s = ch.encode_utf8(&mut buf);
-            let (enc, _, _) = GB18030.encode(s);
-            if enc.len() == 2 {
-                let (lead, trail) = (enc[0], enc[1]);
-                if (0xB0..=0xD7).contains(&lead) && (0xA1..=0xFE).contains(&trail) {
-                    score += 6;
-                } else if (0xA1..=0xA3).contains(&lead) && (0xA1..=0xFE).contains(&trail) {
-                    score += 5;
-                } else if (0xD8..=0xF7).contains(&lead) && (0xA1..=0xFE).contains(&trail) {
-                    score += 2;
-                } else if (0xA4..=0xA9).contains(&lead) && (0xA1..=0xFE).contains(&trail) {
-                    score += 1;
-                } else if trail.is_ascii_alphabetic() {
-                    // Western Latin-1 high byte followed by ASCII letter (e.g. "Señorita", "Straße")
-                    score -= 8;
-                } else {
-                    score -= 3;
-                }
-            } else {
-                score -= 6;
-            }
+            score += score_gb18030_char(ch, &mut encoder, &mut utf8_buf, &mut enc_buf);
         } else if encoding == BIG5 {
-            let s = ch.encode_utf8(&mut buf);
-            let (enc, _, _) = BIG5.encode(s);
-            if enc.len() == 2 {
-                let (lead, trail) = (enc[0], enc[1]);
-                if (0xA4..=0xC6).contains(&lead) && !(lead == 0xC6 && trail >= 0xA1) {
-                    score += 6;
-                } else if (0xA1..=0xA3).contains(&lead) {
-                    score += 5;
-                } else if (0xC9..=0xF9).contains(&lead) {
-                    if trail.is_ascii_alphabetic() {
-                        score -= 6;
-                    } else {
-                        score += 1;
-                    }
-                } else {
-                    score -= 6;
-                }
-            } else {
-                score -= 6;
-            }
+            score += score_big5_char(ch, &mut encoder, &mut utf8_buf, &mut enc_buf);
         } else if encoding == SHIFT_JIS {
-            if (0x3040..=0x309F).contains(&code) || (0x30A0..=0x30FF).contains(&code) {
-                score += 8;
-            } else if is_common_cjk_punct_or_fw {
-                score += 5;
-            } else {
-                let s = ch.encode_utf8(&mut buf);
-                let (enc, _, _) = SHIFT_JIS.encode(s);
-                if enc.len() == 2 {
-                    let (lead, trail) = (enc[0], enc[1]);
-                    if (0x88..=0x98).contains(&lead) {
-                        score += 5;
-                    } else if (0x81..=0x84).contains(&lead) {
-                        score += 4;
-                    } else if ((0x99..=0x9F).contains(&lead) || (0xE0..=0xEA).contains(&lead))
-                        && !trail.is_ascii_alphabetic()
-                    {
-                        score += 2;
-                    } else {
-                        score -= 5;
-                    }
-                } else {
-                    score -= 5;
-                }
-            }
+            score += score_shift_jis_char(
+                ch,
+                code,
+                is_common_cjk_punct_or_fw,
+                &mut encoder,
+                &mut utf8_buf,
+                &mut enc_buf,
+            );
         } else if encoding == EUC_KR {
-            if (0xAC00..=0xD7A3).contains(&code) {
-                score += 8;
-            } else if is_common_cjk_punct_or_fw {
-                score += 5;
-            } else {
-                let s = ch.encode_utf8(&mut buf);
-                let (enc, _, _) = EUC_KR.encode(s);
-                if enc.len() == 2 {
-                    let lead = enc[0];
-                    if (0xA1..=0xAC).contains(&lead) {
-                        score += 4;
-                    } else if (0xCA..=0xFD).contains(&lead) {
-                        score += 2;
-                    } else {
-                        score -= 4;
-                    }
-                } else {
-                    score -= 5;
-                }
-            }
+            score += score_euc_kr_char(
+                ch,
+                code,
+                is_common_cjk_punct_or_fw,
+                &mut encoder,
+                &mut utf8_buf,
+                &mut enc_buf,
+            );
         }
     }
 
     score
+}
+
+fn encode_single_char_to_two_bytes(
+    ch: char,
+    encoder: &mut encoding_rs::Encoder,
+    utf8_buf: &mut [u8; 4],
+    enc_buf: &mut [u8; 8],
+) -> Option<(u8, u8)> {
+    let s = ch.encode_utf8(utf8_buf);
+    let (result, _, written) = encoder.encode_from_utf8_without_replacement(s, enc_buf, false);
+    if matches!(result, encoding_rs::EncoderResult::InputEmpty) && written == 2 {
+        Some((enc_buf[0], enc_buf[1]))
+    } else {
+        None
+    }
+}
+
+fn score_gb18030_char(
+    ch: char,
+    encoder: &mut encoding_rs::Encoder,
+    utf8_buf: &mut [u8; 4],
+    enc_buf: &mut [u8; 8],
+) -> i64 {
+    let Some((lead, trail)) = encode_single_char_to_two_bytes(ch, encoder, utf8_buf, enc_buf)
+    else {
+        return -6;
+    };
+    if (0xB0..=0xD7).contains(&lead) && (0xA1..=0xFE).contains(&trail) {
+        6
+    } else if (0xA1..=0xA3).contains(&lead) && (0xA1..=0xFE).contains(&trail) {
+        5
+    } else if (0xD8..=0xF7).contains(&lead) && (0xA1..=0xFE).contains(&trail) {
+        2
+    } else if (0xA4..=0xA9).contains(&lead) && (0xA1..=0xFE).contains(&trail) {
+        1
+    } else if trail.is_ascii_alphabetic() {
+        // Western Latin-1 high byte followed by ASCII letter (e.g. "Señorita", "Straße")
+        -8
+    } else {
+        -3
+    }
+}
+
+fn score_big5_char(
+    ch: char,
+    encoder: &mut encoding_rs::Encoder,
+    utf8_buf: &mut [u8; 4],
+    enc_buf: &mut [u8; 8],
+) -> i64 {
+    let Some((lead, trail)) = encode_single_char_to_two_bytes(ch, encoder, utf8_buf, enc_buf)
+    else {
+        return -6;
+    };
+    if (0xA4..=0xC6).contains(&lead) && !(lead == 0xC6 && trail >= 0xA1) {
+        6
+    } else if (0xA1..=0xA3).contains(&lead) {
+        5
+    } else if (0xC9..=0xF9).contains(&lead) {
+        if trail.is_ascii_alphabetic() { -6 } else { 1 }
+    } else {
+        -6
+    }
+}
+
+fn score_shift_jis_char(
+    ch: char,
+    code: u32,
+    is_common_cjk_punct_or_fw: bool,
+    encoder: &mut encoding_rs::Encoder,
+    utf8_buf: &mut [u8; 4],
+    enc_buf: &mut [u8; 8],
+) -> i64 {
+    if (0x3040..=0x309F).contains(&code) || (0x30A0..=0x30FF).contains(&code) {
+        return 8;
+    }
+    if is_common_cjk_punct_or_fw {
+        return 5;
+    }
+    let Some((lead, trail)) = encode_single_char_to_two_bytes(ch, encoder, utf8_buf, enc_buf)
+    else {
+        return -5;
+    };
+    if (0x88..=0x98).contains(&lead) {
+        5
+    } else if (0x81..=0x84).contains(&lead) {
+        4
+    } else if ((0x99..=0x9F).contains(&lead) || (0xE0..=0xEA).contains(&lead))
+        && !trail.is_ascii_alphabetic()
+    {
+        2
+    } else {
+        -5
+    }
+}
+
+fn score_euc_kr_char(
+    ch: char,
+    code: u32,
+    is_common_cjk_punct_or_fw: bool,
+    encoder: &mut encoding_rs::Encoder,
+    utf8_buf: &mut [u8; 4],
+    enc_buf: &mut [u8; 8],
+) -> i64 {
+    if (0xAC00..=0xD7A3).contains(&code) {
+        return 8;
+    }
+    if is_common_cjk_punct_or_fw {
+        return 5;
+    }
+    let Some((lead, _)) = encode_single_char_to_two_bytes(ch, encoder, utf8_buf, enc_buf) else {
+        return -5;
+    };
+    if (0xA1..=0xAC).contains(&lead) {
+        4
+    } else if (0xCA..=0xFD).contains(&lead) {
+        2
+    } else {
+        -4
+    }
 }
 
 fn detect_ass_charset_encodings(bytes: &[u8]) -> Vec<&'static Encoding> {

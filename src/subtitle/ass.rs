@@ -1,6 +1,9 @@
 use crate::model::WeightRequest;
 
-use super::diagnostics::{SubtitleWarning, SubtitleWarningKind, is_valid_ass_encoding};
+use super::{
+    diagnostics::{SubtitleWarning, SubtitleWarningKind, is_valid_ass_encoding},
+    strip_prefix_ci,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AssDocument {
@@ -464,13 +467,11 @@ fn parse_dialogue_line(
     })
 }
 
-fn parse_format_fields(rest: &str) -> Vec<String> {
-    rest.split(',')
-        .map(|field| field.trim().to_owned())
-        .collect()
+fn parse_format_fields(rest: &str) -> Vec<&str> {
+    rest.split(',').map(str::trim).collect()
 }
 
-fn find_field(fields: &[String], name: &str) -> Option<usize> {
+fn find_field(fields: &[&str], name: &str) -> Option<usize> {
     fields
         .iter()
         .position(|field| field.eq_ignore_ascii_case(name))
@@ -483,16 +484,6 @@ fn split_fields(rest: &str, expected_field_count: usize) -> Option<Vec<&str>> {
 
     let fields = rest.splitn(expected_field_count, ',').collect::<Vec<_>>();
     (fields.len() == expected_field_count).then_some(fields)
-}
-
-fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    let actual_prefix = line.get(..prefix.len())?;
-
-    if actual_prefix.eq_ignore_ascii_case(prefix) {
-        line.get(prefix.len()..)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]

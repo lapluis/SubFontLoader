@@ -1,17 +1,19 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Result, bail};
 
-use crate::model::{FontSpecRequest, WeightRequest, normalize_font_name};
+use crate::model::{FontSpecRequest, NormalizedFontSet, WeightRequest, normalize_font_name};
 
 use super::{
     ass::{self, AssDialogue},
     compat::{FontUsageContext, evaluate_font_compatibility},
+    contains_ci_ascii,
     diagnostics::{SubtitleWarning, SubtitleWarningKind, is_valid_ass_encoding},
-    encoding,
+    encoding, starts_with_ci, strip_prefix_ci,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,12 +55,9 @@ pub struct SubtitleFontReport {
     pub declared_fonts: BTreeSet<String>,
     pub required_fonts: BTreeSet<String>,
     pub declared_but_unused_fonts: BTreeSet<String>,
-    pub inline_fonts: BTreeSet<String>,
-    pub missing_styles: BTreeSet<String>,
     pub required_specs: BTreeSet<FontSpecRequest>,
     pub spec_char_locations:
         BTreeMap<FontSpecRequest, BTreeMap<char, BTreeMap<PathBuf, BTreeSet<usize>>>>,
-    pub file_warnings: BTreeMap<PathBuf, Vec<SubtitleWarning>>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,13 +161,16 @@ pub fn analyze_ass_text_with_options(
     }
 
     let mut style_defs = BTreeMap::<String, StyleFontDef>::new();
+    let mut declared_fonts = NormalizedFontSet::new();
+    let mut required_fonts = NormalizedFontSet::new();
+    let mut inline_fonts = NormalizedFontSet::new();
 
     for style in document.styles {
         let Some((font_name, is_vertical)) = parse_ass_font_name(&style.font_name) else {
             continue;
         };
 
-        let canonical = insert_or_get_norm_font(&mut usage.declared_fonts, &font_name);
+        let canonical = declared_fonts.intern(&font_name);
         style_defs.insert(
             style_key(&style.name),
             StyleFontDef {
@@ -196,6 +198,9 @@ pub fn analyze_ass_text_with_options(
             &dialogue,
             document.wrap_style,
             &style_defs,
+            &declared_fonts,
+            &mut required_fonts,
+            &mut inline_fonts,
             &mut usage,
             &mut missing_style_lines,
             &mut context_map,
@@ -223,7 +228,10 @@ pub fn analyze_ass_text_with_options(
     }
 
     usage.declared_but_unused_fonts =
-        declared_but_unused_fonts(&usage.declared_fonts, &usage.required_fonts);
+        declared_but_unused_from_sets(&declared_fonts, &required_fonts);
+    usage.declared_fonts = declared_fonts.into_btree_set();
+    usage.required_fonts = required_fonts.into_btree_set();
+    usage.inline_fonts = inline_fonts.into_btree_set();
 
     usage
 }
@@ -241,15 +249,15 @@ pub fn analyze_subtitle_font_report_with_options(
     options: SubtitleAnalyzeOptions,
 ) -> Result<SubtitleFontReport> {
     let mut report = SubtitleFontReport::default();
+    let mut declared_fonts = NormalizedFontSet::new();
+    let mut required_fonts = NormalizedFontSet::new();
     let mut canonical_names = BTreeMap::<String, String>::new();
 
     for path in paths {
         match analyze_subtitle_fonts_with_options(path, options) {
             Ok(usage) => {
-                extend_norm_font(&mut report.declared_fonts, &usage.declared_fonts);
-                extend_norm_font(&mut report.required_fonts, &usage.required_fonts);
-                extend_norm_font(&mut report.inline_fonts, &usage.inline_fonts);
-                extend_ci(&mut report.missing_styles, &usage.missing_styles);
+                declared_fonts.extend_from_iter(usage.declared_fonts.iter().map(String::as_str));
+                required_fonts.extend_from_iter(usage.required_fonts.iter().map(String::as_str));
 
                 for spec in &usage.required_specs {
                     let norm = normalize_font_name(&spec.font_name);
@@ -278,12 +286,6 @@ pub fn analyze_subtitle_font_report_with_options(
                     }
                 }
 
-                if !usage.warnings.is_empty() {
-                    report
-                        .file_warnings
-                        .insert(path.clone(), usage.warnings.clone());
-                }
-
                 report.files.insert(path.clone(), usage);
             }
             Err(error) => report.failed_files.push(SubtitleFileError {
@@ -304,15 +306,56 @@ pub fn analyze_subtitle_font_report_with_options(
     }
 
     report.declared_but_unused_fonts =
-        declared_but_unused_fonts(&report.declared_fonts, &report.required_fonts);
+        declared_but_unused_from_sets(&declared_fonts, &required_fonts);
+    report.declared_fonts = declared_fonts.into_btree_set();
+    report.required_fonts = required_fonts.into_btree_set();
 
     Ok(report)
 }
 
+struct DialogueEvalState {
+    cur_state: Option<InlineFontState>,
+    pending_transforms: Vec<InlineFontState>,
+    drawing_level: u32,
+    wrap_style: u8,
+}
+
+impl DialogueEvalState {
+    fn update_active_states(
+        &mut self,
+        is_top_level: bool,
+        mut update: impl FnMut(&mut InlineFontState),
+    ) {
+        if let Some(state) = self.cur_state.as_mut() {
+            update(state);
+        }
+        if is_top_level {
+            for anim in &mut self.pending_transforms {
+                update(anim);
+            }
+            dedup_pending_transforms(&mut self.pending_transforms, self.cur_state.as_ref());
+        }
+    }
+}
+
+struct OverrideEvalEnv<'a> {
+    line_no: usize,
+    base_style: Option<&'a StyleFontDef>,
+    style_defs: &'a BTreeMap<String, StyleFontDef>,
+    declared_fonts: &'a NormalizedFontSet,
+    reported_bad_fe: bool,
+    usage: &'a mut SubtitleFontUsage,
+    missing_style_lines: &'a mut BTreeMap<String, BTreeSet<usize>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn analyze_dialogue_line(
     dialogue: &AssDialogue,
     script_wrap_style: u8,
     style_defs: &BTreeMap<String, StyleFontDef>,
+    declared_fonts: &NormalizedFontSet,
+    required_fonts: &mut NormalizedFontSet,
+    inline_fonts: &mut NormalizedFontSet,
     usage: &mut SubtitleFontUsage,
     missing_style_lines: &mut BTreeMap<String, BTreeSet<usize>>,
     context_map: &mut BTreeMap<(String, bool, u16, bool), FontUsageContext>,
@@ -335,12 +378,22 @@ fn analyze_dialogue_line(
         missing_style_lines,
     );
 
-    let mut cur_state = base_style.map(InlineFontState::from_style);
-    let mut pending_transforms = Vec::<InlineFontState>::new();
-    let mut drawing_level = 0u32;
-    let mut wrap_style = script_wrap_style;
+    let mut eval_state = DialogueEvalState {
+        cur_state: base_style.map(InlineFontState::from_style),
+        pending_transforms: Vec::new(),
+        drawing_level: 0,
+        wrap_style: script_wrap_style,
+    };
+    let mut env = OverrideEvalEnv {
+        line_no: dialogue.line,
+        base_style,
+        style_defs,
+        declared_fonts,
+        reported_bad_fe: false,
+        usage,
+        missing_style_lines,
+    };
     let mut reported_fullwidth_tag = false;
-    let mut reported_bad_fe = false;
 
     let mut remaining = dialogue.text.as_str();
     loop {
@@ -350,19 +403,29 @@ fn analyze_dialogue_line(
             None => remaining,
         };
 
-        if !text_slice.is_empty() && drawing_level == 0 {
-            let rendered = decode_ass_text_escapes(text_slice, wrap_style);
+        if !text_slice.is_empty() && eval_state.drawing_level == 0 {
+            let rendered = decode_ass_text_escapes(text_slice, eval_state.wrap_style);
             if !rendered.is_empty() {
-                if let Some(state) = &cur_state {
-                    confirm_state_usage(state, &rendered, dialogue.line, usage, context_map);
+                if let Some(state) = &eval_state.cur_state {
+                    confirm_state_usage(
+                        state,
+                        &rendered,
+                        dialogue.line,
+                        required_fonts,
+                        inline_fonts,
+                        env.usage,
+                        context_map,
+                    );
                 }
-                for anim_state in &pending_transforms {
-                    if cur_state.as_ref() != Some(anim_state) {
+                for anim_state in &eval_state.pending_transforms {
+                    if eval_state.cur_state.as_ref() != Some(anim_state) {
                         confirm_state_usage(
                             anim_state,
                             &rendered,
                             dialogue.line,
-                            usage,
+                            required_fonts,
+                            inline_fonts,
+                            env.usage,
                             context_map,
                         );
                     }
@@ -377,7 +440,7 @@ fn analyze_dialogue_line(
         let block = &remaining[open_idx + 1..close_idx];
         if !reported_fullwidth_tag && has_non_ascii_in_override_block(block) {
             reported_fullwidth_tag = true;
-            usage.warnings.push(SubtitleWarning {
+            env.usage.warnings.push(SubtitleWarning {
                 kind: SubtitleWarningKind::TagResidue,
                 line: Some(dialogue.line),
                 item: "Override Block".to_owned(),
@@ -385,39 +448,17 @@ fn analyze_dialogue_line(
             });
         }
 
-        apply_override_block(
-            block,
-            dialogue.line,
-            true,
-            base_style,
-            style_defs,
-            &mut cur_state,
-            &mut pending_transforms,
-            &mut drawing_level,
-            &mut wrap_style,
-            &mut reported_bad_fe,
-            usage,
-            missing_style_lines,
-        );
+        apply_override_block(block, true, &mut eval_state, &mut env);
 
         remaining = &remaining[close_idx + 1..];
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_override_block(
     block: &str,
-    line_no: usize,
     is_top_level: bool,
-    base_style: Option<&StyleFontDef>,
-    style_defs: &BTreeMap<String, StyleFontDef>,
-    cur_state: &mut Option<InlineFontState>,
-    pending_transforms: &mut Vec<InlineFontState>,
-    drawing_level: &mut u32,
-    wrap_style: &mut u8,
-    reported_bad_fe: &mut bool,
-    usage: &mut SubtitleFontUsage,
-    missing_style_lines: &mut BTreeMap<String, BTreeSet<usize>>,
+    state: &mut DialogueEvalState,
+    env: &mut OverrideEvalEnv<'_>,
 ) {
     let mut index = 0usize;
 
@@ -428,212 +469,195 @@ fn apply_override_block(
         index += rest.len() - command.len();
 
         if let Some((inner, consumed)) = parse_transform_block(command) {
-            if let Some(first_slash) = inner.find('\\') {
-                let mut anim_state = cur_state.clone();
-                let mut dummy_transforms = Vec::new();
-                let mut dummy_drawing = *drawing_level;
-                let mut dummy_wrap = *wrap_style;
-                apply_override_block(
-                    &inner[first_slash..],
-                    line_no,
-                    false,
-                    base_style,
-                    style_defs,
-                    &mut anim_state,
-                    &mut dummy_transforms,
-                    &mut dummy_drawing,
-                    &mut dummy_wrap,
-                    reported_bad_fe,
-                    usage,
-                    missing_style_lines,
-                );
-                if let Some(anim) = anim_state
-                    && cur_state.as_ref() != Some(&anim)
-                    && !pending_transforms.contains(&anim)
-                {
-                    pending_transforms.push(anim);
-                }
-                for nested in dummy_transforms {
-                    if cur_state.as_ref() != Some(&nested) && !pending_transforms.contains(&nested)
-                    {
-                        pending_transforms.push(nested);
-                    }
-                }
-            }
+            handle_transform_command(inner, state, env);
             index += consumed;
             continue;
         }
 
         if starts_with_ci(command, "fn") {
             let (raw_arg, consumed) = read_command_argument(&command[2..]);
-            let trimmed = raw_arg.trim();
-            if trimmed.is_empty() || trimmed == "0" {
-                // Reset font_name & vertical flag back to dialogue base style (VSFilter behavior)
-                if let Some(base) = base_style {
-                    let state = cur_state.get_or_insert_with(|| InlineFontState::from_style(base));
-                    state.font_name = base.font_name.clone();
-                    state.is_vertical = base.is_vertical;
-                    state.is_from_style_or_reset = true;
-                    if is_top_level {
-                        for anim in pending_transforms.iter_mut() {
-                            anim.font_name = base.font_name.clone();
-                            anim.is_vertical = base.is_vertical;
-                            anim.is_from_style_or_reset = true;
-                        }
-                        dedup_pending_transforms(pending_transforms, cur_state.as_ref());
-                    }
-                } else {
-                    *cur_state = None;
-                    if is_top_level {
-                        pending_transforms.clear();
-                    }
-                }
-            } else if trimmed == "@"
-                || trimmed
-                    .strip_prefix('@')
-                    .is_some_and(|s| s.trim().is_empty())
-            {
-                usage.warnings.push(SubtitleWarning {
-                    kind: SubtitleWarningKind::AssSyntax,
-                    line: Some(line_no),
-                    item: "\\fn".to_owned(),
-                    message: format!("Illegal isolated '@' in \\fn tag: \\fn{trimmed}"),
-                });
-            } else if let Some((font_name, is_vertical)) = parse_ass_font_name(trimmed) {
-                let canonical = canonicalize_font_name(&usage.declared_fonts, &font_name);
-                match cur_state {
-                    Some(state) => {
-                        state.font_name = canonical.clone();
-                        state.is_vertical = is_vertical;
-                        state.is_from_style_or_reset = false;
-                    }
-                    None => {
-                        *cur_state = Some(InlineFontState {
-                            font_name: canonical.clone(),
-                            is_vertical,
-                            weight: base_style.map(|b| b.weight).unwrap_or_default(),
-                            is_italic: base_style.is_some_and(|b| b.is_italic),
-                            encoding: base_style.map(|b| b.encoding).unwrap_or(1),
-                            is_from_style_or_reset: false,
-                        });
-                    }
-                }
-                if is_top_level {
-                    for anim in pending_transforms.iter_mut() {
-                        anim.font_name = canonical.clone();
-                        anim.is_vertical = is_vertical;
-                        anim.is_from_style_or_reset = false;
-                    }
-                    dedup_pending_transforms(pending_transforms, cur_state.as_ref());
-                }
-            }
+            handle_fn_command(raw_arg, is_top_level, state, env);
             index += 2 + consumed;
             continue;
         }
 
         if let Some((fe_arg, consumed)) = parse_fe_command(command) {
-            let trimmed = fe_arg.trim();
-            if trimmed.is_empty() || trimmed == "0" {
-                if let Some(base) = base_style {
-                    if let Some(state) = cur_state.as_mut() {
-                        state.encoding = base.encoding;
-                    }
-                    if is_top_level {
-                        for anim in pending_transforms.iter_mut() {
-                            anim.encoding = base.encoding;
-                        }
-                        dedup_pending_transforms(pending_transforms, cur_state.as_ref());
-                    }
-                }
-            } else if let Ok(enc) = trimmed.parse::<i32>()
-                && is_valid_ass_encoding(enc)
-            {
-                let enc_u16 = enc as u16;
-                if let Some(state) = cur_state.as_mut() {
-                    state.encoding = enc_u16;
-                }
-                if is_top_level {
-                    for anim in pending_transforms.iter_mut() {
-                        anim.encoding = enc_u16;
-                    }
-                    dedup_pending_transforms(pending_transforms, cur_state.as_ref());
-                }
-            } else if !*reported_bad_fe {
-                *reported_bad_fe = true;
-                usage.warnings.push(SubtitleWarning {
-                    kind: SubtitleWarningKind::AssSyntax,
-                    line: Some(line_no),
-                    item: format!("\\fe{trimmed}"),
-                    message: format!("Illegal \\fe charset setting '{trimmed}'"),
-                });
-            }
+            handle_fe_command(fe_arg, is_top_level, state, env);
             index += consumed;
             continue;
         }
 
         if let Some((p_level, consumed)) = parse_p_command(command) {
-            *drawing_level = p_level;
+            state.drawing_level = p_level;
             index += consumed;
             continue;
         }
 
         if let Some((q_val, consumed)) = parse_q_command(command) {
-            *wrap_style = q_val;
+            state.wrap_style = q_val;
             index += consumed;
             continue;
         }
 
         if let Some((weight_opt, consumed)) = parse_b_command(command) {
             let next_weight = weight_opt.unwrap_or_else(|| {
-                base_style
+                env.base_style
                     .map(|b| b.weight)
                     .unwrap_or(WeightRequest::Regular)
             });
-            if let Some(state) = cur_state.as_mut() {
-                state.weight = next_weight;
-            }
-            if is_top_level {
-                for anim in pending_transforms.iter_mut() {
-                    anim.weight = next_weight;
-                }
-                dedup_pending_transforms(pending_transforms, cur_state.as_ref());
-            }
+            state.update_active_states(is_top_level, |s| s.weight = next_weight);
             index += consumed;
             continue;
         }
 
         if let Some((italic_opt, consumed)) = parse_i_command(command) {
-            let next_italic = italic_opt.unwrap_or_else(|| base_style.is_some_and(|b| b.is_italic));
-            if let Some(state) = cur_state.as_mut() {
-                state.is_italic = next_italic;
-            }
-            if is_top_level {
-                for anim in pending_transforms.iter_mut() {
-                    anim.is_italic = next_italic;
-                }
-                dedup_pending_transforms(pending_transforms, cur_state.as_ref());
-            }
+            let next_italic =
+                italic_opt.unwrap_or_else(|| env.base_style.is_some_and(|b| b.is_italic));
+            state.update_active_states(is_top_level, |s| s.is_italic = next_italic);
             index += consumed;
             continue;
         }
 
         if starts_with_ci(command, "r") {
             let (style_arg, consumed) = read_command_argument(&command[1..]);
-            let trimmed = style_arg.trim();
-            if trimmed.is_empty() {
-                *cur_state = base_style.map(InlineFontState::from_style);
-                pending_transforms.clear();
-            } else if style_defs.contains_key(&style_key(trimmed)) || !is_vsfiltermod_r_tag(trimmed)
-            {
-                let resolved =
-                    resolve_style_ref(trimmed, line_no, style_defs, usage, missing_style_lines)
-                        .or(base_style);
-                *cur_state = resolved.map(InlineFontState::from_style);
-                pending_transforms.clear();
-            }
+            handle_reset_command(style_arg, state, env);
             index += 1 + consumed;
-            continue;
         }
+    }
+}
+
+fn handle_transform_command(
+    inner: &str,
+    state: &mut DialogueEvalState,
+    env: &mut OverrideEvalEnv<'_>,
+) {
+    let Some(first_slash) = inner.find('\\') else {
+        return;
+    };
+    let mut anim_eval = DialogueEvalState {
+        cur_state: state.cur_state.clone(),
+        pending_transforms: Vec::new(),
+        drawing_level: state.drawing_level,
+        wrap_style: state.wrap_style,
+    };
+    apply_override_block(&inner[first_slash..], false, &mut anim_eval, env);
+
+    if let Some(anim) = anim_eval.cur_state
+        && state.cur_state.as_ref() != Some(&anim)
+        && !state.pending_transforms.contains(&anim)
+    {
+        state.pending_transforms.push(anim);
+    }
+    for nested in anim_eval.pending_transforms {
+        if state.cur_state.as_ref() != Some(&nested) && !state.pending_transforms.contains(&nested)
+        {
+            state.pending_transforms.push(nested);
+        }
+    }
+}
+
+fn handle_fn_command(
+    raw_arg: &str,
+    is_top_level: bool,
+    state: &mut DialogueEvalState,
+    env: &mut OverrideEvalEnv<'_>,
+) {
+    let trimmed = raw_arg.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        // Reset font_name & vertical flag back to dialogue base style (VSFilter behavior)
+        if let Some(base) = env.base_style {
+            state
+                .cur_state
+                .get_or_insert_with(|| InlineFontState::from_style(base));
+            state.update_active_states(is_top_level, |s| {
+                s.font_name = base.font_name.clone();
+                s.is_vertical = base.is_vertical;
+                s.is_from_style_or_reset = true;
+            });
+        } else {
+            state.cur_state = None;
+            if is_top_level {
+                state.pending_transforms.clear();
+            }
+        }
+    } else if trimmed == "@"
+        || trimmed
+            .strip_prefix('@')
+            .is_some_and(|s| s.trim().is_empty())
+    {
+        env.usage.warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(env.line_no),
+            item: "\\fn".to_owned(),
+            message: format!("Illegal isolated '@' in \\fn tag: \\fn{trimmed}"),
+        });
+    } else if let Some((font_name, is_vertical)) = parse_ass_font_name(trimmed) {
+        let canonical = env.declared_fonts.canonicalize(&font_name);
+        if state.cur_state.is_none() {
+            state.cur_state = Some(InlineFontState {
+                font_name: canonical.clone(),
+                is_vertical,
+                weight: env.base_style.map(|b| b.weight).unwrap_or_default(),
+                is_italic: env.base_style.is_some_and(|b| b.is_italic),
+                encoding: env.base_style.map(|b| b.encoding).unwrap_or(1),
+                is_from_style_or_reset: false,
+            });
+        }
+        state.update_active_states(is_top_level, |s| {
+            s.font_name = canonical.clone();
+            s.is_vertical = is_vertical;
+            s.is_from_style_or_reset = false;
+        });
+    }
+}
+
+fn handle_fe_command(
+    fe_arg: &str,
+    is_top_level: bool,
+    state: &mut DialogueEvalState,
+    env: &mut OverrideEvalEnv<'_>,
+) {
+    let trimmed = fe_arg.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        if let Some(base) = env.base_style {
+            state.update_active_states(is_top_level, |s| s.encoding = base.encoding);
+        }
+    } else if let Ok(enc) = trimmed.parse::<i32>()
+        && is_valid_ass_encoding(enc)
+    {
+        let enc_u16 = enc as u16;
+        state.update_active_states(is_top_level, |s| s.encoding = enc_u16);
+    } else if !env.reported_bad_fe {
+        env.reported_bad_fe = true;
+        env.usage.warnings.push(SubtitleWarning {
+            kind: SubtitleWarningKind::AssSyntax,
+            line: Some(env.line_no),
+            item: format!("\\fe{trimmed}"),
+            message: format!("Illegal \\fe charset setting '{trimmed}'"),
+        });
+    }
+}
+
+fn handle_reset_command(
+    style_arg: &str,
+    state: &mut DialogueEvalState,
+    env: &mut OverrideEvalEnv<'_>,
+) {
+    let trimmed = style_arg.trim();
+    if trimmed.is_empty() {
+        state.cur_state = env.base_style.map(InlineFontState::from_style);
+        state.pending_transforms.clear();
+    } else if env.style_defs.contains_key(&style_key(trimmed)) || !is_vsfiltermod_r_tag(trimmed) {
+        let resolved = resolve_style_ref(
+            trimmed,
+            env.line_no,
+            env.style_defs,
+            env.usage,
+            env.missing_style_lines,
+        )
+        .or(env.base_style);
+        state.cur_state = resolved.map(InlineFontState::from_style);
+        state.pending_transforms.clear();
     }
 }
 
@@ -641,25 +665,32 @@ fn dedup_pending_transforms(
     pending_transforms: &mut Vec<InlineFontState>,
     cur_state: Option<&InlineFontState>,
 ) {
-    let mut unique = Vec::with_capacity(pending_transforms.len());
-    for state in pending_transforms.drain(..) {
-        if cur_state != Some(&state) && !unique.contains(&state) {
-            unique.push(state);
+    let mut write = 0usize;
+    for read in 0..pending_transforms.len() {
+        let is_duplicate = cur_state == Some(&pending_transforms[read])
+            || pending_transforms[..write].contains(&pending_transforms[read]);
+        if !is_duplicate {
+            if write != read {
+                pending_transforms.swap(write, read);
+            }
+            write += 1;
         }
     }
-    *pending_transforms = unique;
+    pending_transforms.truncate(write);
 }
 
 fn confirm_state_usage(
     state: &InlineFontState,
     rendered_text: &str,
     line_no: usize,
+    required_fonts: &mut NormalizedFontSet,
+    inline_fonts: &mut NormalizedFontSet,
     usage: &mut SubtitleFontUsage,
     context_map: &mut BTreeMap<(String, bool, u16, bool), FontUsageContext>,
 ) {
-    let canonical_font = insert_or_get_norm_font(&mut usage.required_fonts, &state.font_name);
+    let canonical_font = required_fonts.intern(&state.font_name);
     if !state.is_from_style_or_reset {
-        insert_norm_font(&mut usage.inline_fonts, canonical_font.clone());
+        inline_fonts.insert(canonical_font.clone());
     }
 
     let spec = FontSpecRequest {
@@ -739,9 +770,9 @@ fn find_complete_override_block(text: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn decode_ass_text_escapes(segment: &str, wrap_style: u8) -> String {
+fn decode_ass_text_escapes(segment: &str, wrap_style: u8) -> Cow<'_, str> {
     if !segment.contains('\\') {
-        return segment.to_owned();
+        return Cow::Borrowed(segment);
     }
 
     let mut out = String::with_capacity(segment.len());
@@ -776,7 +807,7 @@ fn decode_ass_text_escapes(segment: &str, wrap_style: u8) -> String {
             out.push(ch);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn has_srt_override_residue(text: &str) -> bool {
@@ -997,13 +1028,6 @@ fn is_vsfiltermod_r_tag(arg: &str) -> bool {
     false
 }
 
-fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    let actual_prefix = value.get(..prefix.len())?;
-    actual_prefix
-        .eq_ignore_ascii_case(prefix)
-        .then(|| &value[prefix.len()..])
-}
-
 fn read_command_argument(value: &str) -> (&str, usize) {
     match value.find('\\') {
         Some(index) => (&value[..index], index),
@@ -1029,97 +1053,15 @@ fn style_key(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn starts_with_ci(value: &str, prefix: &str) -> bool {
-    let Some(actual_prefix) = value.get(..prefix.len()) else {
-        return false;
-    };
-
-    actual_prefix.eq_ignore_ascii_case(prefix)
-}
-
-fn contains_ci_ascii(haystack: &str, needle: &str) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
-}
-
-fn extend_norm_font(target: &mut BTreeSet<String>, source: &BTreeSet<String>) {
-    for value in source {
-        insert_norm_font(target, value.clone());
-    }
-}
-
-fn extend_ci(target: &mut BTreeSet<String>, source: &BTreeSet<String>) {
-    for value in source {
-        insert_ci(target, value.clone());
-    }
-}
-
-fn declared_but_unused_fonts(
-    declared_fonts: &BTreeSet<String>,
-    required_fonts: &BTreeSet<String>,
+fn declared_but_unused_from_sets(
+    declared_fonts: &NormalizedFontSet,
+    required_fonts: &NormalizedFontSet,
 ) -> BTreeSet<String> {
-    let mut unused_fonts = BTreeSet::new();
-
-    for font_name in declared_fonts {
-        if !contains_norm_font(required_fonts, font_name) {
-            insert_norm_font(&mut unused_fonts, font_name.clone());
-        }
-    }
-
-    unused_fonts
-}
-
-fn canonicalize_font_name(existing_set: &BTreeSet<String>, candidate: &str) -> String {
-    let candidate_norm = normalize_font_name(candidate);
-    if !candidate_norm.is_empty()
-        && let Some(existing) = existing_set
-            .iter()
-            .find(|item| normalize_font_name(item) == candidate_norm)
-    {
-        existing.clone()
-    } else {
-        candidate.to_owned()
-    }
-}
-
-fn insert_or_get_norm_font(target: &mut BTreeSet<String>, value: &str) -> String {
-    let value_norm = normalize_font_name(value);
-    if !value_norm.is_empty()
-        && let Some(existing) = target
-            .iter()
-            .find(|item| normalize_font_name(item) == value_norm)
-    {
-        existing.clone()
-    } else if !value_norm.is_empty() {
-        let owned = value.to_owned();
-        target.insert(owned.clone());
-        owned
-    } else {
-        value.to_owned()
-    }
-}
-
-fn insert_norm_font(target: &mut BTreeSet<String>, value: String) {
-    let value_norm = normalize_font_name(&value);
-    if value_norm.is_empty() {
-        return;
-    }
-    if !target
+    declared_fonts
         .iter()
-        .any(|existing| normalize_font_name(existing) == value_norm)
-    {
-        target.insert(value);
-    }
-}
-
-fn contains_norm_font(values: &BTreeSet<String>, value: &str) -> bool {
-    let value_norm = normalize_font_name(value);
-    !value_norm.is_empty()
-        && values
-            .iter()
-            .any(|existing| normalize_font_name(existing) == value_norm)
+        .filter(|(norm, _)| !required_fonts.contains_norm(norm))
+        .map(|(_, canonical)| canonical.to_owned())
+        .collect()
 }
 
 fn insert_ci(target: &mut BTreeSet<String>, value: String) {
