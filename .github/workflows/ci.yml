@@ -12,84 +12,15 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  quality:
-    name: Format, test, and lint (x64)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run tests
-        run: cargo test --locked --all-targets
-
-      - name: Run tests (all features)
-        run: cargo test --locked --all-targets --all-features
-
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Run Clippy (all features)
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-  msrv:
-    name: Check MSRV (1.93)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Install Rust 1.93
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.93"
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check MSRV compilation
-        run: cargo check --locked --all-targets --all-features
-
-  test-arm64:
-    name: Test (ARM64)
-    runs-on: windows-11-arm
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run tests
-        run: cargo test --locked --all-targets
-
-      - name: Run tests (all features)
-        run: cargo test --locked --all-targets --all-features
-
   check-release-tag:
     name: Check for release tag
     runs-on: ubuntu-latest
     outputs:
-      should_build: ${{ steps.check.outputs.should_build }}
+      should_run: ${{ steps.check.outputs.should_run }}
     steps:
       - name: Checkout
+        if: github.event_name == 'push'
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
@@ -101,28 +32,37 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "Non-push event (${{ github.event_name }}); running CI."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           PACKAGE_VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')"
           EXPECTED_TAG="v${PACKAGE_VERSION}"
 
           if git tag --points-at "$GITHUB_SHA" --list "$EXPECTED_TAG" | grep -Fxq -- "$EXPECTED_TAG"; then
-            echo "Current commit has release tag '$EXPECTED_TAG'; skipping the duplicate CI build."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Current commit has release tag '$EXPECTED_TAG'; skipping CI in favor of Release workflow."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Current commit has no matching release tag; running CI build."
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Current commit has no matching release tag; running CI."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
           fi
 
+  checks:
+    needs: [check-release-tag]
+    if: needs.check-release-tag.outputs.should_run == 'true'
+    uses: ./.github/workflows/_checks.yml
+
   build:
-    needs: [quality, msrv, test-arm64, check-release-tag]
-    if: needs.check-release-tag.outputs.should_build == 'true'
+    needs: [checks]
     uses: ./.github/workflows/_build.yml
     with:
       bin_name: SubFontLoader
       release_tag: ""
 
   build-checker:
-    needs: [quality, msrv, test-arm64, check-release-tag]
-    if: needs.check-release-tag.outputs.should_build == 'true'
+    needs: [checks]
     uses: ./.github/workflows/_build.yml
     with:
       bin_name: SubFontChecker

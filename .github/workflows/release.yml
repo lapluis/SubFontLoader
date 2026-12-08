@@ -42,15 +42,19 @@ jobs:
 
           echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
-  build-and-upload:
+  checks:
     needs: validate-release
+    uses: ./.github/workflows/_checks.yml
+
+  build-and-upload:
+    needs: [validate-release, checks]
     uses: ./.github/workflows/_build.yml
     with:
       bin_name: SubFontLoader
       release_tag: ${{ needs.validate-release.outputs.tag }}
 
   build-and-upload-checker:
-    needs: validate-release
+    needs: [validate-release, checks]
     uses: ./.github/workflows/_build.yml
     with:
       bin_name: SubFontChecker
@@ -58,7 +62,7 @@ jobs:
       release_tag: ${{ needs.validate-release.outputs.tag }}
 
   publish-release:
-    needs: [validate-release, build-and-upload, build-and-upload-checker]
+    needs: [validate-release, checks, build-and-upload, build-and-upload-checker]
     runs-on: ubuntu-latest
     permissions:
       contents: write
