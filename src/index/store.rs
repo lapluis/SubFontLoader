@@ -227,7 +227,8 @@ impl FontIndex {
             ..ScanSummary::default()
         };
 
-        let font_paths = prepare_font_paths(&root_path, font_paths, scan_warnings, &mut summary)?;
+        let font_paths =
+            prepare_font_paths(&root_path, root, font_paths, scan_warnings, &mut summary)?;
         check_cancelled(cancel)?;
         let total_files = font_paths.len();
         summary.scanned_files = total_files;
@@ -334,7 +335,7 @@ impl FontIndex {
             }
             Ok(_) => {
                 return self.rebuild_root_with_cancel(
-                    &root_path,
+                    root,
                     raw_font_paths,
                     scan_warnings,
                     on_progress,
@@ -343,7 +344,7 @@ impl FontIndex {
             }
             Err(error) if is_recoverable_index_error(&error) => {
                 return self.rebuild_root_with_cancel(
-                    &root_path,
+                    root,
                     raw_font_paths,
                     scan_warnings,
                     on_progress,
@@ -357,8 +358,13 @@ impl FontIndex {
             root: root_path.clone(),
             ..ScanSummary::default()
         };
-        let font_paths =
-            prepare_font_paths(&root_path, raw_font_paths, scan_warnings, &mut summary)?;
+        let font_paths = prepare_font_paths(
+            &root_path,
+            root,
+            raw_font_paths,
+            scan_warnings,
+            &mut summary,
+        )?;
         check_cancelled(cancel)?;
         let total_files = font_paths.len();
         summary.scanned_files = total_files;
@@ -367,7 +373,7 @@ impl FontIndex {
             total_files,
         });
 
-        let protected_prefixes = collect_inaccessible_prefixes(&root_path, inaccessible_dirs);
+        let protected_prefixes = collect_inaccessible_prefixes(&root_path, root, inaccessible_dirs);
 
         let IncrementalPlan {
             to_analyze,
@@ -384,7 +390,7 @@ impl FontIndex {
             Ok(plan) => plan,
             Err(error) if is_recoverable_index_error(&error) => {
                 return self.rebuild_root_with_cancel(
-                    &root_path,
+                    root,
                     raw_font_paths,
                     scan_warnings,
                     on_progress,
@@ -864,7 +870,8 @@ fn summary_from_meta_for_root(meta: &MetaRecord, root_path: PathBuf) -> ScanSumm
 }
 
 fn prepare_font_paths(
-    root: &Path,
+    canonical_root: &Path,
+    raw_root: &Path,
     paths: &[PathBuf],
     scan_warnings: &[String],
     summary: &mut ScanSummary,
@@ -874,17 +881,8 @@ fn prepare_font_paths(
 
     let mut font_paths = Vec::with_capacity(paths.len());
     for path in paths {
-        let normalized_path = if path.strip_prefix(root).is_ok() {
-            path.clone()
-        } else if let Ok(canonical) = path.canonicalize() {
-            PathBuf::from(
-                crate::model::strip_windows_verbatim_prefix(&canonical.to_string_lossy())
-                    .into_owned(),
-            )
-        } else {
-            path.clone()
-        };
-        let relative_path = relative_path_text(root, &normalized_path)?;
+        let normalized_path = normalize_discovered_font_path(canonical_root, raw_root, path);
+        let relative_path = relative_path_text(canonical_root, &normalized_path)?;
         font_paths.push(DiscoveredFontPath {
             path: normalized_path,
             relative_path,
@@ -893,6 +891,21 @@ fn prepare_font_paths(
 
     font_paths.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(font_paths)
+}
+
+fn normalize_discovered_font_path(canonical_root: &Path, raw_root: &Path, path: &Path) -> PathBuf {
+    if path.strip_prefix(canonical_root).is_ok() {
+        return path.to_path_buf();
+    }
+    if let Ok(relative) = path.strip_prefix(raw_root) {
+        return canonical_root.join(relative);
+    }
+    if let Ok(canonical) = path.canonicalize() {
+        return PathBuf::from(
+            crate::model::strip_windows_verbatim_prefix(&canonical.to_string_lossy()).into_owned(),
+        );
+    }
+    path.to_path_buf()
 }
 
 fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
@@ -1051,14 +1064,36 @@ fn normalized_path_components_lower(path: &Path) -> Vec<String> {
         .collect()
 }
 
-fn collect_inaccessible_prefixes(root: &Path, inaccessible_dirs: &[PathBuf]) -> Vec<Vec<String>> {
-    let root_comps = normalized_path_components_lower(root);
+fn strip_component_prefix<'a>(path: &'a [String], prefix: &[String]) -> Option<&'a [String]> {
+    if path.len() >= prefix.len() && path[..prefix.len()] == prefix[..] {
+        Some(&path[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn collect_inaccessible_prefixes(
+    canonical_root: &Path,
+    raw_root: &Path,
+    inaccessible_dirs: &[PathBuf],
+) -> Vec<Vec<String>> {
+    let canonical_root_comps = normalized_path_components_lower(canonical_root);
+    let raw_root_comps = normalized_path_components_lower(raw_root);
     let mut prefixes = Vec::new();
 
     for dir in inaccessible_dirs {
         let dir_comps = normalized_path_components_lower(dir);
-        if dir_comps.len() >= root_comps.len() && dir_comps[..root_comps.len()] == root_comps[..] {
-            prefixes.push(dir_comps[root_comps.len()..].to_vec());
+        if let Some(rel) = strip_component_prefix(&dir_comps, &canonical_root_comps)
+            .or_else(|| strip_component_prefix(&dir_comps, &raw_root_comps))
+        {
+            prefixes.push(rel.to_vec());
+            continue;
+        }
+        if let Ok(canonical_dir) = dir.canonicalize() {
+            let canonical_dir_comps = normalized_path_components_lower(&canonical_dir);
+            if let Some(rel) = strip_component_prefix(&canonical_dir_comps, &canonical_root_comps) {
+                prefixes.push(rel.to_vec());
+            }
         }
     }
 
@@ -1629,6 +1664,33 @@ mod tests {
         assert_eq!(summary.unavailable_files, 1);
         assert_eq!(index.query_name("Protected Family")?.len(), 1);
         assert!(index.query_name("Vanished Family")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn non_canonical_root_resolves_disappeared_fonts_and_inaccessible_dirs() -> anyhow::Result<()> {
+        let canonical_root = Path::new(r"C:\Users\runneradmin\AppData\Local\Temp\fonts");
+        let raw_root = Path::new(r"C:\Users\RUNNER~1\AppData\Local\Temp\fonts");
+
+        let mut summary = ScanSummary::default();
+        let prepared = prepare_font_paths(
+            canonical_root,
+            raw_root,
+            &[raw_root.join("vanished.ttf")],
+            &[],
+            &mut summary,
+        )?;
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].relative_path, "vanished.ttf");
+        assert_eq!(prepared[0].path, canonical_root.join("vanished.ttf"));
+
+        let prefixes =
+            collect_inaccessible_prefixes(canonical_root, raw_root, &[raw_root.join("restricted")]);
+        assert_eq!(prefixes, vec![vec!["restricted".to_owned()]]);
+        assert!(is_under_inaccessible_dir(
+            "Restricted/protected.ttf",
+            &prefixes
+        ));
         Ok(())
     }
 }
