@@ -1,11 +1,15 @@
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::HashMap, path::Path};
 
 use crate::service::{
-    CheckWarning, CheckWarningKind, CollationOutcome, CollationUnusedFontFile,
-    CollationUsedFontFile, FailedFont, normalize_font_name,
+    CheckWarning, CollationOutcome, CollationUnusedFontFile, CollationUsedFontFile, FailedFont,
+    ServiceSubtitleFileError as SubtitleFileError, normalize_font_name,
 };
 
-use super::super::view_model::{ResultRow, RowKind, collapse_single_line};
+use super::super::view_model::{
+    ResultRow, RowKind, append_failed_subtitles_text, append_warnings_text, child_warning_row,
+    collapse_single_line, failed_subtitle_row, font_file_label, is_font_scoped_warning, push_line,
+    standalone_warning_row,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CollationFilter {
@@ -29,18 +33,12 @@ pub struct CollationView {
     pub missing_aliases: Vec<String>,
     pub declared_but_unused_aliases: Vec<String>,
     pub failed_fonts: Vec<FailedFont>,
-    pub failed_subtitle_files: Vec<String>,
+    pub failed_subtitle_files: Vec<SubtitleFileError>,
     pub check_warnings: Vec<CheckWarning>,
 }
 
 impl CollationView {
     pub fn from_outcome(outcome: CollationOutcome) -> Self {
-        let failed_subtitle_files = outcome
-            .failed_subtitle_files
-            .iter()
-            .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
-            .collect();
-
         Self {
             subtitle_count: outcome.subtitle_count,
             scanned_font_count: outcome.scanned_font_count,
@@ -50,7 +48,7 @@ impl CollationView {
             missing_aliases: outcome.missing_aliases,
             declared_but_unused_aliases: outcome.declared_but_unused_aliases,
             failed_fonts: outcome.failed_fonts,
-            failed_subtitle_files,
+            failed_subtitle_files: outcome.failed_subtitle_files,
             check_warnings: outcome.check_warnings,
         }
     }
@@ -172,34 +170,8 @@ impl CollationView {
             output.push('\n');
         }
 
-        if !self.failed_subtitle_files.is_empty() {
-            push_line(&mut output, "[SUBTITLE FILES FAILED]".to_owned());
-            for failure in &self.failed_subtitle_files {
-                push_line(&mut output, format!("- {failure}"));
-            }
-            output.push('\n');
-        }
-
-        if !self.check_warnings.is_empty() {
-            push_line(&mut output, "[WARNINGS]".to_owned());
-            for warn in &self.check_warnings {
-                if warn.location == "—" || warn.location.is_empty() {
-                    push_line(
-                        &mut output,
-                        format!("- [{}] {}: {}", warn.status, warn.item, warn.detail),
-                    );
-                } else {
-                    push_line(
-                        &mut output,
-                        format!(
-                            "- [{}] {}: {} ({})",
-                            warn.status, warn.item, warn.detail, warn.location
-                        ),
-                    );
-                }
-            }
-            output.push('\n');
-        }
+        append_failed_subtitles_text(&mut output, &self.failed_subtitle_files);
+        append_warnings_text(&mut output, &self.check_warnings);
 
         push_line(&mut output, "[DECLARED BUT UNUSED]".to_owned());
         for alias in &self.declared_but_unused_aliases {
@@ -225,25 +197,7 @@ impl CollationView {
             }
 
             for failure in &self.failed_subtitle_files {
-                let (item, detail, location) = match failure.split_once(": ") {
-                    Some((path_part, err_part)) => (
-                        font_file_label(Path::new(path_part)),
-                        collapse_single_line(err_part),
-                        path_part.to_owned(),
-                    ),
-                    None => (
-                        "Subtitle File".to_owned(),
-                        collapse_single_line(failure),
-                        "—".to_owned(),
-                    ),
-                };
-                rows.push(ResultRow {
-                    kind: RowKind::Failed,
-                    status: "Subtitle Error".to_owned(),
-                    item,
-                    detail,
-                    location,
-                });
+                rows.push(failed_subtitle_row(failure));
             }
         }
 
@@ -325,24 +279,22 @@ impl CollationView {
             standalone: Vec::new(),
         };
 
-        let used_keys: Vec<BTreeSet<String>> = self
-            .used_font_files
-            .iter()
-            .map(|group| {
-                group
-                    .aliases
-                    .iter()
-                    .chain(group.requested_names.iter())
-                    .map(|name| normalize_font_name(name))
-                    .filter(|name| !name.is_empty())
-                    .collect()
-            })
-            .collect();
-        let missing_keys: Vec<String> = self
-            .missing_aliases
-            .iter()
-            .map(|name| normalize_font_name(name))
-            .collect();
+        let mut used_index: HashMap<String, usize> = HashMap::new();
+        for (idx, group) in self.used_font_files.iter().enumerate() {
+            for name in group.aliases.iter().chain(group.requested_names.iter()) {
+                let norm = normalize_font_name(name);
+                if !norm.is_empty() {
+                    used_index.entry(norm).or_insert(idx);
+                }
+            }
+        }
+        let mut missing_index: HashMap<String, usize> = HashMap::new();
+        for (idx, name) in self.missing_aliases.iter().enumerate() {
+            let norm = normalize_font_name(name);
+            if !norm.is_empty() {
+                missing_index.entry(norm).or_insert(idx);
+            }
+        }
 
         for warn in &self.check_warnings {
             if !is_font_scoped_warning(warn.kind) {
@@ -351,13 +303,9 @@ impl CollationView {
             }
 
             let item_norm = normalize_font_name(&warn.item);
-            if !item_norm.is_empty()
-                && let Some(idx) = used_keys.iter().position(|keys| keys.contains(&item_norm))
-            {
+            if let Some(&idx) = used_index.get(&item_norm) {
                 grouped.used[idx].push(warn);
-            } else if !item_norm.is_empty()
-                && let Some(idx) = missing_keys.iter().position(|key| key == &item_norm)
-            {
+            } else if let Some(&idx) = missing_index.get(&item_norm) {
                 grouped.missing[idx].push(warn);
             } else {
                 grouped.standalone.push(warn);
@@ -372,37 +320,6 @@ struct GroupedWarnings<'a> {
     used: Vec<Vec<&'a CheckWarning>>,
     missing: Vec<Vec<&'a CheckWarning>>,
     standalone: Vec<&'a CheckWarning>,
-}
-
-fn is_font_scoped_warning(kind: CheckWarningKind) -> bool {
-    matches!(
-        kind,
-        CheckWarningKind::MissingGlyphs
-            | CheckWarningKind::NoCharacterInfo
-            | CheckWarningKind::DuplicateFont
-            | CheckWarningKind::FontSuffix
-            | CheckWarningKind::FontCompatibility
-    )
-}
-
-fn standalone_warning_row(warn: &CheckWarning) -> ResultRow {
-    ResultRow {
-        kind: RowKind::Warning,
-        status: warn.status.clone(),
-        item: warn.item.clone(),
-        detail: collapse_single_line(&warn.detail),
-        location: warn.location.clone(),
-    }
-}
-
-fn child_warning_row(warn: &CheckWarning) -> ResultRow {
-    ResultRow {
-        kind: RowKind::Warning,
-        status: format!("  └ {}", warn.status),
-        item: String::new(),
-        detail: collapse_single_line(&warn.detail),
-        location: warn.location.clone(),
-    }
 }
 
 pub fn overview_rows(notice: Option<(RowKind, &str)>) -> Vec<ResultRow> {
@@ -442,17 +359,6 @@ pub fn overview_rows(notice: Option<(RowKind, &str)>) -> Vec<ResultRow> {
     });
 
     rows
-}
-
-fn font_file_label(path: &Path) -> String {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
-}
-
-fn push_line(output: &mut String, line: String) {
-    output.push_str(&line);
-    output.push('\n');
 }
 
 #[cfg(test)]

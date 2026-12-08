@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -18,10 +18,10 @@ use winsafe::{self as w, co, gui, prelude::*};
 
 use super::{
     commands, dialogs,
-    dispatch::{UiDispatcher, panic_message},
+    dispatch::{ProgressThrottle, UiDispatcher, panic_message},
     layout::{
-        WINDOW_SIZE, button, check_box, edit_multiline_text, filter_button_at, label,
-        minimum_track_size, row_colors, set_window_visible, window_ex_style, window_style,
+        self, WINDOW_SIZE, button, check_box, edit_multiline_text, filter_button_at, label,
+        minimum_track_size, row_colors, window_ex_style, window_style,
     },
     view_model::{RowKind, collapse_single_line},
 };
@@ -546,17 +546,14 @@ impl CollationWindow {
         *self.active_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
 
         let handle = thread::spawn(move || {
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut throttle = ProgressThrottle::new(Duration::from_millis(50));
             let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 worker::run_task_with_progress_and_cancel(
                     task,
                     |progress| {
-                        if !progress.is_boundary()
-                            && last_emit.elapsed() < Duration::from_millis(50)
-                        {
+                        if !throttle.should_emit(progress.is_boundary()) {
                             return;
                         }
-                        last_emit = Instant::now();
 
                         let app_for_ui = progress_app.clone();
                         let state_for_ui = Arc::clone(&progress_state);
@@ -661,28 +658,13 @@ impl CollationWindow {
     }
 
     fn fit_workspace_above_status_bar(&self) -> w::SysResult<()> {
-        let client_rc = self.wnd.hwnd().GetClientRect()?;
-        let sb_rc = self.status_bar.hwnd().GetWindowRect()?;
-        let sb_height = (sb_rc.bottom - sb_rc.top).max(0);
-        let top = gui::dpi_y(WORKSPACE_TOP_Y);
-        let left = gui::dpi_x(16);
-        let width = (client_rc.right - gui::dpi_x(32)).max(100);
-        let height = (client_rc.bottom - top - sb_height - gui::dpi_y(8)).max(100);
-
-        for hwnd in [self.result_list.hwnd(), self.result_edit.hwnd()] {
-            hwnd.SetWindowPos(
-                w::HwndPlace::None,
-                w::POINT { x: left, y: top },
-                w::SIZE {
-                    cx: width,
-                    cy: height,
-                },
-                co::SWP::NOZORDER,
-            )?;
-        }
-
-        let _ = self.result_list.cols().get(3).set_width_to_fill();
-        Ok(())
+        layout::fit_workspace_above_status_bar(
+            &self.wnd,
+            &self.status_bar,
+            &self.result_list,
+            &self.result_edit,
+            WORKSPACE_TOP_Y,
+        )
     }
 
     fn update_ui(&self, state: &mut CollationAppState) {
@@ -691,50 +673,18 @@ impl CollationWindow {
         let next_rows = state.compute_rows();
         if state.displayed_rows != next_rows {
             state.displayed_rows = next_rows;
-            self.sync_result_list(state);
+            layout::sync_result_list(&self.result_list, &self.row_kinds, &state.displayed_rows);
         }
 
-        self.sync_workspace_visibility(state.show_raw_text);
+        layout::sync_workspace_visibility(
+            &self.result_list,
+            &self.result_edit,
+            &self.view_mode_btn,
+            state.show_raw_text,
+        );
         self.update_controls(state);
-        self.update_progress_bar(state);
+        layout::update_progress_bar(&self.progress_bar, state.progress);
         self.update_status_bar(state);
-    }
-
-    fn sync_result_list(&self, state: &CollationAppState) {
-        {
-            let mut row_kinds = self.row_kinds.lock().unwrap();
-            row_kinds.clear();
-            row_kinds.extend(state.displayed_rows.iter().map(|row| row.kind));
-        }
-
-        self.result_list.set_redraw(false);
-        let _ = self.result_list.items().delete_all();
-        for row in &state.displayed_rows {
-            let _ = self.result_list.items().add(
-                &[
-                    row.status.as_str(),
-                    row.item.as_str(),
-                    row.detail.as_str(),
-                    row.location.as_str(),
-                ],
-                None,
-                (),
-            );
-        }
-        self.result_list.set_redraw(true);
-        let _ = self.result_list.cols().get(3).set_width_to_fill();
-        let _ = self.result_list.hwnd().InvalidateRect(None, true);
-    }
-
-    fn sync_workspace_visibility(&self, show_raw_text: bool) {
-        set_window_visible(self.result_list.hwnd(), !show_raw_text);
-        set_window_visible(self.result_edit.hwnd(), show_raw_text);
-        let mode_label = if show_raw_text {
-            commands::BTN_TABLE_VIEW
-        } else {
-            commands::BTN_RAW_TEXT_VIEW
-        };
-        let _ = self.view_mode_btn.hwnd().SetWindowText(mode_label);
     }
 
     fn update_controls(&self, state: &CollationAppState) {
@@ -787,18 +737,6 @@ impl CollationWindow {
         self.skip_zero_chk.hwnd().EnableWindow(idle);
     }
 
-    fn update_progress_bar(&self, state: &CollationAppState) {
-        if let Some((done, total)) = state.progress {
-            self.progress_bar.set_range(0, total);
-            self.progress_bar.set_position(done);
-        } else {
-            self.progress_bar.set_range(0, 100);
-            self.progress_bar.set_position(0);
-        }
-
-        self.progress_bar.set_state(co::PBST::NORMAL);
-    }
-
     fn update_status_bar(&self, state: &CollationAppState) {
         let part0 = collapse_single_line(&state.primary_status_text());
         let part1 = collapse_single_line(&state.secondary_status_text());
@@ -810,7 +748,6 @@ impl CollationWindow {
     }
 
     fn set_report_text(&self, text: &str) -> w::SysResult<()> {
-        let text = edit_multiline_text(text);
-        self.result_edit.set_text(&text)
+        layout::set_report_text(&self.result_edit, text)
     }
 }

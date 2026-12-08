@@ -5,6 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use winsafe::{self as w, co, gui, msg, prelude::*};
@@ -92,6 +93,28 @@ impl UiDispatcher {
 
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+}
+
+pub(super) struct ProgressThrottle {
+    last_emit: Instant,
+    interval: Duration,
+}
+
+impl ProgressThrottle {
+    pub(super) fn new(interval: Duration) -> Self {
+        Self {
+            last_emit: Instant::now() - Duration::from_secs(1),
+            interval,
+        }
+    }
+
+    pub(super) fn should_emit(&mut self, is_boundary: bool) -> bool {
+        if !is_boundary && self.last_emit.elapsed() < self.interval {
+            return false;
+        }
+        self.last_emit = Instant::now();
+        true
     }
 }
 

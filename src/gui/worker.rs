@@ -206,11 +206,7 @@ where
                 outcome.resolve_report,
                 &outcome.load_summary,
             );
-            view.failed_subtitle_files = outcome
-                .failed_subtitle_files
-                .iter()
-                .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
-                .collect();
+            view.failed_subtitle_files = outcome.failed_subtitle_files;
             view.check_warnings = outcome.check_warnings;
 
             Ok(GuiEvent::FontsLoaded { view })

@@ -1,9 +1,8 @@
-use winsafe::{self as w, co, gui, prelude::*};
+use winsafe::{self as w, prelude::*};
 
 use super::{
     super::{
-        commands,
-        layout::{self, edit_multiline_text, set_window_visible},
+        commands, layout,
         state::{AppState, LoadStatus},
         view_model::{ResultFilter, collapse_single_line, display_path},
     },
@@ -12,28 +11,13 @@ use super::{
 
 impl MainWindow {
     pub(super) fn fit_workspace_above_status_bar(&self) -> w::SysResult<()> {
-        let client_rc = self.wnd.hwnd().GetClientRect()?;
-        let sb_rc = self.status_bar.hwnd().GetWindowRect()?;
-        let sb_height = (sb_rc.bottom - sb_rc.top).max(0);
-        let top = gui::dpi_y(layout::WORKSPACE_TOP_Y);
-        let left = gui::dpi_x(16);
-        let width = (client_rc.right - gui::dpi_x(32)).max(100);
-        let height = (client_rc.bottom - top - sb_height - gui::dpi_y(8)).max(100);
-
-        for hwnd in [self.result_list.hwnd(), self.result_edit.hwnd()] {
-            hwnd.SetWindowPos(
-                w::HwndPlace::None,
-                w::POINT { x: left, y: top },
-                w::SIZE {
-                    cx: width,
-                    cy: height,
-                },
-                co::SWP::NOZORDER,
-            )?;
-        }
-
-        let _ = self.result_list.cols().get(3).set_width_to_fill();
-        Ok(())
+        layout::fit_workspace_above_status_bar(
+            &self.wnd,
+            &self.status_bar,
+            &self.result_list,
+            &self.result_edit,
+            layout::WORKSPACE_TOP_Y,
+        )
     }
 
     pub(super) fn update_ui(&self, state: &mut AppState) {
@@ -49,50 +33,18 @@ impl MainWindow {
         let next_rows = state.compute_rows();
         if state.displayed_rows != next_rows {
             state.displayed_rows = next_rows;
-            self.sync_result_list(state);
+            layout::sync_result_list(&self.result_list, &self.row_kinds, &state.displayed_rows);
         }
 
-        self.sync_workspace_visibility(state.show_raw_text);
+        layout::sync_workspace_visibility(
+            &self.result_list,
+            &self.result_edit,
+            &self.view_mode_btn,
+            state.show_raw_text,
+        );
         self.update_filter_and_action_controls(state);
-        self.update_progress_bar(state);
+        layout::update_progress_bar(&self.progress_bar, state.progress);
         self.update_status_bar(state);
-    }
-
-    fn sync_result_list(&self, state: &AppState) {
-        {
-            let mut row_kinds = self.row_kinds.lock().unwrap();
-            row_kinds.clear();
-            row_kinds.extend(state.displayed_rows.iter().map(|row| row.kind));
-        }
-
-        self.result_list.set_redraw(false);
-        let _ = self.result_list.items().delete_all();
-        for row in &state.displayed_rows {
-            let _ = self.result_list.items().add(
-                &[
-                    row.status.as_str(),
-                    row.item.as_str(),
-                    row.detail.as_str(),
-                    row.location.as_str(),
-                ],
-                None,
-                (),
-            );
-        }
-        self.result_list.set_redraw(true);
-        let _ = self.result_list.cols().get(3).set_width_to_fill();
-        let _ = self.result_list.hwnd().InvalidateRect(None, true);
-    }
-
-    fn sync_workspace_visibility(&self, show_raw_text: bool) {
-        set_window_visible(self.result_list.hwnd(), !show_raw_text);
-        set_window_visible(self.result_edit.hwnd(), show_raw_text);
-        let mode_label = if show_raw_text {
-            commands::BTN_TABLE_VIEW
-        } else {
-            commands::BTN_RAW_TEXT_VIEW
-        };
-        let _ = self.view_mode_btn.hwnd().SetWindowText(mode_label);
     }
 
     fn update_filter_and_action_controls(&self, state: &AppState) {
@@ -155,18 +107,6 @@ impl MainWindow {
         self.skip_zero_chk.hwnd().EnableWindow(idle);
     }
 
-    fn update_progress_bar(&self, state: &AppState) {
-        if let Some((done, total)) = state.progress {
-            self.progress_bar.set_range(0, total);
-            self.progress_bar.set_position(done);
-        } else {
-            self.progress_bar.set_range(0, 100);
-            self.progress_bar.set_position(0);
-        }
-
-        self.progress_bar.set_state(co::PBST::NORMAL);
-    }
-
     pub(super) fn update_status_bar(&self, state: &AppState) {
         let part0 = collapse_single_line(&state.index_status.status_text());
         let part1 = collapse_single_line(&state.load_status_bar_text());
@@ -178,7 +118,6 @@ impl MainWindow {
     }
 
     pub(super) fn set_report_text(&self, text: &str) -> w::SysResult<()> {
-        let text = edit_multiline_text(text);
-        self.result_edit.set_text(&text)
+        layout::set_report_text(&self.result_edit, text)
     }
 }

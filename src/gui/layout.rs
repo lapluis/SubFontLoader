@@ -1,8 +1,11 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Mutex};
 
-use winsafe::{self as w, co, gui};
+use winsafe::{self as w, co, gui, prelude::*};
 
-use super::view_model::RowKind;
+use super::{
+    commands,
+    view_model::{ResultRow, RowKind},
+};
 
 pub(super) const WINDOW_SIZE: (i32, i32) = (960, 680);
 pub(super) const WORKSPACE_TOP_Y: i32 = 146;
@@ -46,6 +49,100 @@ pub(super) fn set_window_visible(hwnd: &w::HWND, visible: bool) {
     if hwnd.IsWindowVisible() != visible {
         hwnd.ShowWindow(if visible { co::SW::SHOW } else { co::SW::HIDE });
     }
+}
+
+pub(super) fn fit_workspace_above_status_bar(
+    wnd: &gui::WindowMain,
+    status_bar: &gui::StatusBar,
+    result_list: &gui::ListView,
+    result_edit: &gui::Edit,
+    top_y: i32,
+) -> w::SysResult<()> {
+    let client_rc = wnd.hwnd().GetClientRect()?;
+    let sb_rc = status_bar.hwnd().GetWindowRect()?;
+    let sb_height = (sb_rc.bottom - sb_rc.top).max(0);
+    let top = gui::dpi_y(top_y);
+    let left = gui::dpi_x(16);
+    let width = (client_rc.right - gui::dpi_x(32)).max(100);
+    let height = (client_rc.bottom - top - sb_height - gui::dpi_y(8)).max(100);
+
+    for hwnd in [result_list.hwnd(), result_edit.hwnd()] {
+        hwnd.SetWindowPos(
+            w::HwndPlace::None,
+            w::POINT { x: left, y: top },
+            w::SIZE {
+                cx: width,
+                cy: height,
+            },
+            co::SWP::NOZORDER,
+        )?;
+    }
+
+    let _ = result_list.cols().get(3).set_width_to_fill();
+    Ok(())
+}
+
+pub(super) fn sync_result_list(
+    result_list: &gui::ListView,
+    row_kinds: &Mutex<Vec<RowKind>>,
+    rows: &[ResultRow],
+) {
+    {
+        let mut kinds = row_kinds.lock().unwrap();
+        kinds.clear();
+        kinds.extend(rows.iter().map(|row| row.kind));
+    }
+
+    result_list.set_redraw(false);
+    let _ = result_list.items().delete_all();
+    for row in rows {
+        let _ = result_list.items().add(
+            &[
+                row.status.as_str(),
+                row.item.as_str(),
+                row.detail.as_str(),
+                row.location.as_str(),
+            ],
+            None,
+            (),
+        );
+    }
+    result_list.set_redraw(true);
+    let _ = result_list.cols().get(3).set_width_to_fill();
+    let _ = result_list.hwnd().InvalidateRect(None, true);
+}
+
+pub(super) fn sync_workspace_visibility(
+    result_list: &gui::ListView,
+    result_edit: &gui::Edit,
+    view_mode_btn: &gui::Button,
+    show_raw_text: bool,
+) {
+    set_window_visible(result_list.hwnd(), !show_raw_text);
+    set_window_visible(result_edit.hwnd(), show_raw_text);
+    let mode_label = if show_raw_text {
+        commands::BTN_TABLE_VIEW
+    } else {
+        commands::BTN_RAW_TEXT_VIEW
+    };
+    let _ = view_mode_btn.hwnd().SetWindowText(mode_label);
+}
+
+pub(super) fn update_progress_bar(progress_bar: &gui::ProgressBar, progress: Option<(u32, u32)>) {
+    if let Some((done, total)) = progress {
+        progress_bar.set_range(0, total);
+        progress_bar.set_position(done);
+    } else {
+        progress_bar.set_range(0, 100);
+        progress_bar.set_position(0);
+    }
+
+    progress_bar.set_state(co::PBST::NORMAL);
+}
+
+pub(super) fn set_report_text(result_edit: &gui::Edit, text: &str) -> w::SysResult<()> {
+    let text = edit_multiline_text(text);
+    result_edit.set_text(&text)
 }
 
 pub(super) fn window_style() -> co::WS {

@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -21,7 +21,7 @@ use super::{
     commands,
     config::GuiConfig,
     dialogs,
-    dispatch::{UiDispatcher, panic_message},
+    dispatch::{ProgressThrottle, UiDispatcher, panic_message},
     layout::{
         WINDOW_SIZE, WORKSPACE_TOP_Y, button, check_box, filter_button, label, window_ex_style,
         window_style,
@@ -383,46 +383,21 @@ impl MainWindow {
         let mut session = task.take_session();
 
         let handle = thread::spawn(move || {
-            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut throttle = ProgressThrottle::new(Duration::from_millis(50));
             let event = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 worker::run_task_with_progress_and_cancel(
                     task,
                     &mut session,
                     |progress| {
-                        let is_boundary = progress.is_boundary();
-                        if !is_boundary && last_emit.elapsed() < Duration::from_millis(50) {
+                        if !throttle.should_emit(progress.is_boundary()) {
                             return;
                         }
-                        last_emit = Instant::now();
 
                         let app_for_ui = progress_app.clone();
                         let state_for_ui = Arc::clone(&progress_state);
                         progress_dispatcher.post(move || {
                             let mut state = state_for_ui.lock().unwrap();
-                            if state.is_busy {
-                                match progress {
-                                    WorkerProgress::Index(index_progress) => {
-                                        if let Some(next_status) =
-                                            state.index_status.with_progress(index_progress)
-                                        {
-                                            state.index_status = next_status;
-                                            state.set_progress(
-                                                index_progress.processed_files,
-                                                index_progress.total_files,
-                                            );
-                                            app_for_ui.update_ui(&mut state);
-                                        }
-                                    }
-                                    WorkerProgress::FontLoad { processed, total } => {
-                                        state.set_progress(processed, total);
-                                        app_for_ui.update_ui(&mut state);
-                                    }
-                                    WorkerProgress::FontUnload { remaining, total } => {
-                                        state.set_progress(remaining, total);
-                                        app_for_ui.update_ui(&mut state);
-                                    }
-                                }
-                            }
+                            app_for_ui.apply_progress(&mut state, progress);
                             Ok(())
                         });
                     },
@@ -450,6 +425,29 @@ impl MainWindow {
         });
 
         *self.active_worker.lock().unwrap() = Some(handle);
+    }
+
+    fn apply_progress(&self, state: &mut AppState, progress: WorkerProgress) {
+        if !state.is_busy {
+            return;
+        }
+        match progress {
+            WorkerProgress::Index(index_progress) => {
+                if let Some(next_status) = state.index_status.with_progress(index_progress) {
+                    state.index_status = next_status;
+                    state.set_progress(index_progress.processed_files, index_progress.total_files);
+                    self.update_ui(state);
+                }
+            }
+            WorkerProgress::FontLoad { processed, total } => {
+                state.set_progress(processed, total);
+                self.update_ui(state);
+            }
+            WorkerProgress::FontUnload { remaining, total } => {
+                state.set_progress(remaining, total);
+                self.update_ui(state);
+            }
+        }
     }
 
     fn apply_event(
@@ -487,27 +485,11 @@ impl MainWindow {
                 GuiEvent::IndexFailed { error } => {
                     state.index_status = IndexStatus::Failed(error.clone());
                     state.last_notice = Some((RowKind::Failed, error));
-                    if let Some(inputs) = startup_inputs
-                        && !inputs.is_empty()
-                        && matches!(
-                            service::classify_dropped_inputs(&inputs),
-                            DroppedInputKind::FontFiles | DroppedInputKind::FontArchive
-                        )
-                    {
-                        auto_load = Some(inputs);
-                    }
+                    auto_load = take_direct_font_startup_inputs(startup_inputs);
                 }
                 GuiEvent::IndexUnavailable { inspection } => {
                     state.index_status = IndexStatus::from_inspection(inspection);
-                    if let Some(inputs) = startup_inputs
-                        && !inputs.is_empty()
-                        && matches!(
-                            service::classify_dropped_inputs(&inputs),
-                            DroppedInputKind::FontFiles | DroppedInputKind::FontArchive
-                        )
-                    {
-                        auto_load = Some(inputs);
-                    }
+                    auto_load = take_direct_font_startup_inputs(startup_inputs);
                 }
                 GuiEvent::FontRootSwitched {
                     summary,
@@ -656,5 +638,19 @@ pub(super) fn make_update_task(state: &Arc<Mutex<AppState>>) -> GuiTask {
     GuiTask::UpdateIndex {
         font_root: state.font_root.clone(),
         db_path: state.db_path.clone(),
+    }
+}
+
+fn take_direct_font_startup_inputs(startup_inputs: Option<Vec<PathBuf>>) -> Option<Vec<PathBuf>> {
+    let inputs = startup_inputs?;
+    if !inputs.is_empty()
+        && matches!(
+            service::classify_dropped_inputs(&inputs),
+            DroppedInputKind::FontFiles | DroppedInputKind::FontArchive
+        )
+    {
+        Some(inputs)
+    } else {
+        None
     }
 }

@@ -1,10 +1,12 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
 use crate::service::{
-    CheckWarning, CheckWarningKind, FailedFont, LoadSummary, ResolveReport, normalize_font_name,
+    CheckWarning, CheckWarningKind, FailedFont, LoadSummary, ResolveReport,
+    ServiceSubtitleFileError as SubtitleFileError, normalize_font_name,
+    strip_windows_verbatim_prefix,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,7 +54,7 @@ pub struct SubtitleLoadView {
     pub missing_alias_count: usize,
     pub local_groups: Vec<LocalFontGroup>,
     pub failed_local_fonts: Vec<FailedLocalFont>,
-    pub failed_subtitle_files: Vec<String>,
+    pub failed_subtitle_files: Vec<SubtitleFileError>,
     pub check_warnings: Vec<CheckWarning>,
     pub declared_but_unused_aliases: Vec<String>,
     pub system_aliases: Vec<String>,
@@ -105,7 +107,7 @@ impl SubtitleLoadView {
         let mut local_groups = groups.into_values().collect::<Vec<_>>();
         local_groups.retain(|group| group.loaded);
 
-        let loaded_local_font_count = local_groups.iter().filter(|group| group.loaded).count();
+        let loaded_local_font_count = local_groups.len();
         let failed_local_fonts = load_summary
             .failed
             .iter()
@@ -253,34 +255,8 @@ impl SubtitleLoadView {
             output.push('\n');
         }
 
-        if !self.failed_subtitle_files.is_empty() {
-            push_line(&mut output, "[SUBTITLE FILES FAILED]".to_owned());
-            for failure in &self.failed_subtitle_files {
-                push_line(&mut output, format!("- {failure}"));
-            }
-            output.push('\n');
-        }
-
-        if !self.check_warnings.is_empty() {
-            push_line(&mut output, "[WARNINGS]".to_owned());
-            for warn in &self.check_warnings {
-                if warn.location == "—" || warn.location.is_empty() {
-                    push_line(
-                        &mut output,
-                        format!("- [{}] {}: {}", warn.status, warn.item, warn.detail),
-                    );
-                } else {
-                    push_line(
-                        &mut output,
-                        format!(
-                            "- [{}] {}: {} ({})",
-                            warn.status, warn.item, warn.detail, warn.location
-                        ),
-                    );
-                }
-            }
-            output.push('\n');
-        }
+        append_failed_subtitles_text(&mut output, &self.failed_subtitle_files);
+        append_warnings_text(&mut output, &self.check_warnings);
 
         push_line(&mut output, "[SYSTEM SKIPPED]".to_owned());
         for alias in &self.system_aliases {
@@ -343,25 +319,7 @@ impl SubtitleLoadView {
             }
 
             for failure in &self.failed_subtitle_files {
-                let (item, detail, location) = match failure.split_once(": ") {
-                    Some((path_part, err_part)) => (
-                        font_file_label(Path::new(path_part)),
-                        collapse_single_line(err_part),
-                        path_part.to_owned(),
-                    ),
-                    None => (
-                        "Subtitle File".to_owned(),
-                        collapse_single_line(failure),
-                        "—".to_owned(),
-                    ),
-                };
-                rows.push(ResultRow {
-                    kind: RowKind::Failed,
-                    status: "Subtitle Error".to_owned(),
-                    item,
-                    detail,
-                    location,
-                });
+                rows.push(failed_subtitle_row(failure));
             }
         }
 
@@ -449,29 +407,29 @@ impl SubtitleLoadView {
             standalone: Vec::new(),
         };
 
-        let loaded_keys: Vec<BTreeSet<String>> = self
-            .local_groups
-            .iter()
-            .map(|group| {
-                group
-                    .aliases
-                    .iter()
-                    .chain(group.requested_names.iter())
-                    .map(|name| normalize_font_name(name))
-                    .filter(|name| !name.is_empty())
-                    .collect()
-            })
-            .collect();
-        let system_keys: Vec<String> = self
-            .system_aliases
-            .iter()
-            .map(|name| normalize_font_name(name))
-            .collect();
-        let missing_keys: Vec<String> = self
-            .missing_aliases
-            .iter()
-            .map(|name| normalize_font_name(name))
-            .collect();
+        let mut loaded_index: HashMap<String, usize> = HashMap::new();
+        for (idx, group) in self.local_groups.iter().enumerate() {
+            for name in group.aliases.iter().chain(group.requested_names.iter()) {
+                let norm = normalize_font_name(name);
+                if !norm.is_empty() {
+                    loaded_index.entry(norm).or_insert(idx);
+                }
+            }
+        }
+        let mut system_index: HashMap<String, usize> = HashMap::new();
+        for (idx, name) in self.system_aliases.iter().enumerate() {
+            let norm = normalize_font_name(name);
+            if !norm.is_empty() {
+                system_index.entry(norm).or_insert(idx);
+            }
+        }
+        let mut missing_index: HashMap<String, usize> = HashMap::new();
+        for (idx, name) in self.missing_aliases.iter().enumerate() {
+            let norm = normalize_font_name(name);
+            if !norm.is_empty() {
+                missing_index.entry(norm).or_insert(idx);
+            }
+        }
 
         for warn in &self.check_warnings {
             if !is_font_scoped_warning(warn.kind) {
@@ -480,19 +438,11 @@ impl SubtitleLoadView {
             }
 
             let item_norm = normalize_font_name(&warn.item);
-            if !item_norm.is_empty()
-                && let Some(idx) = loaded_keys
-                    .iter()
-                    .position(|keys| keys.contains(&item_norm))
-            {
+            if let Some(&idx) = loaded_index.get(&item_norm) {
                 grouped.loaded[idx].push(warn);
-            } else if !item_norm.is_empty()
-                && let Some(idx) = system_keys.iter().position(|key| key == &item_norm)
-            {
+            } else if let Some(&idx) = system_index.get(&item_norm) {
                 grouped.system[idx].push(warn);
-            } else if !item_norm.is_empty()
-                && let Some(idx) = missing_keys.iter().position(|key| key == &item_norm)
-            {
+            } else if let Some(&idx) = missing_index.get(&item_norm) {
                 grouped.missing[idx].push(warn);
             } else {
                 grouped.standalone.push(warn);
@@ -510,7 +460,7 @@ struct GroupedWarnings<'a> {
     standalone: Vec<&'a CheckWarning>,
 }
 
-fn is_font_scoped_warning(kind: CheckWarningKind) -> bool {
+pub(super) fn is_font_scoped_warning(kind: CheckWarningKind) -> bool {
     matches!(
         kind,
         CheckWarningKind::MissingGlyphs
@@ -521,7 +471,7 @@ fn is_font_scoped_warning(kind: CheckWarningKind) -> bool {
     )
 }
 
-fn standalone_warning_row(warn: &CheckWarning) -> ResultRow {
+pub(super) fn standalone_warning_row(warn: &CheckWarning) -> ResultRow {
     ResultRow {
         kind: RowKind::Warning,
         status: warn.status.clone(),
@@ -531,7 +481,7 @@ fn standalone_warning_row(warn: &CheckWarning) -> ResultRow {
     }
 }
 
-fn child_warning_row(warn: &CheckWarning) -> ResultRow {
+pub(super) fn child_warning_row(warn: &CheckWarning) -> ResultRow {
     ResultRow {
         kind: RowKind::Warning,
         status: format!("  └ {}", warn.status),
@@ -539,6 +489,57 @@ fn child_warning_row(warn: &CheckWarning) -> ResultRow {
         detail: collapse_single_line(&warn.detail),
         location: warn.location.clone(),
     }
+}
+
+pub(super) fn failed_subtitle_row(failure: &SubtitleFileError) -> ResultRow {
+    ResultRow {
+        kind: RowKind::Failed,
+        status: "Subtitle Error".to_owned(),
+        item: font_file_label(&failure.path),
+        detail: collapse_single_line(&failure.error),
+        location: display_path(&failure.path),
+    }
+}
+
+pub(super) fn append_failed_subtitles_text(
+    output: &mut String,
+    failed_subtitle_files: &[SubtitleFileError],
+) {
+    if failed_subtitle_files.is_empty() {
+        return;
+    }
+    push_line(output, "[SUBTITLE FILES FAILED]".to_owned());
+    for failure in failed_subtitle_files {
+        push_line(
+            output,
+            format!("- {}: {}", display_path(&failure.path), failure.error),
+        );
+    }
+    output.push('\n');
+}
+
+pub(super) fn append_warnings_text(output: &mut String, check_warnings: &[CheckWarning]) {
+    if check_warnings.is_empty() {
+        return;
+    }
+    push_line(output, "[WARNINGS]".to_owned());
+    for warn in check_warnings {
+        if warn.location == "—" || warn.location.is_empty() {
+            push_line(
+                output,
+                format!("- [{}] {}: {}", warn.status, warn.item, warn.detail),
+            );
+        } else {
+            push_line(
+                output,
+                format!(
+                    "- [{}] {}: {} ({})",
+                    warn.status, warn.item, warn.detail, warn.location
+                ),
+            );
+        }
+    }
+    output.push('\n');
 }
 
 pub fn overview_rows(
@@ -589,14 +590,7 @@ pub fn overview_rows(
 }
 
 pub(super) fn display_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.into_owned()
-    }
+    strip_windows_verbatim_prefix(&path.to_string_lossy()).into_owned()
 }
 
 pub(super) fn collapse_single_line(text: &str) -> String {
@@ -613,13 +607,13 @@ fn push_unique_alias(aliases: &mut Vec<String>, alias: String) {
     }
 }
 
-fn font_file_label(path: &Path) -> String {
+pub(super) fn font_file_label(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn push_line(output: &mut String, line: String) {
+pub(super) fn push_line(output: &mut String, line: String) {
     output.push_str(&line);
     output.push('\n');
 }
@@ -745,7 +739,10 @@ mod tests {
     #[test]
     fn render_text_lists_failed_subtitle_files_and_warnings() {
         let view = SubtitleLoadView {
-            failed_subtitle_files: vec!["bad.ass: failed to read bad.ass".to_owned()],
+            failed_subtitle_files: vec![super::SubtitleFileError {
+                path: PathBuf::from("bad.ass"),
+                error: "failed to read bad.ass".to_owned(),
+            }],
             check_warnings: vec![CheckWarning {
                 kind: CheckWarningKind::UndefinedStyle,
                 status: "Undefined Style".to_owned(),
@@ -802,8 +799,10 @@ mod tests {
             report,
             &load_summary,
         );
-        view.failed_subtitle_files
-            .push("dir/bad.ass: invalid header".to_owned());
+        view.failed_subtitle_files.push(super::SubtitleFileError {
+            path: PathBuf::from("dir/bad.ass"),
+            error: "invalid header".to_owned(),
+        });
         view.check_warnings.push(CheckWarning {
             kind: CheckWarningKind::MissingGlyphs,
             status: "Missing Chars".to_owned(),
