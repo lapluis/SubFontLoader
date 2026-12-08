@@ -133,6 +133,8 @@ fn write_toml_basic_string(out: &mut String, value: &str) {
 fn parse_config_toml(content: &str) -> Result<GuiConfig> {
     let mut config = GuiConfig::default();
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    let mut in_unknown_section = false;
+    let mut seen_keys = [false; 4];
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
@@ -140,31 +142,50 @@ fn parse_config_toml(content: &str) -> Result<GuiConfig> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((raw_key, raw_value)) = line.split_once('=') else {
+
+        if is_toml_table_header(line) {
+            in_unknown_section = true;
+            continue;
+        }
+        if in_unknown_section {
+            continue;
+        }
+
+        let Some((raw_key, raw_value)) = split_key_value(line) else {
             bail!("line {line_no}: expected 'key = value'");
         };
-        let key = raw_key.trim();
-        if key.is_empty() {
-            bail!("line {line_no}: empty key");
-        }
+        let key = parse_toml_key(raw_key)
+            .with_context(|| format!("line {line_no}: invalid key '{raw_key}'"))?;
         let value = raw_value.trim();
 
-        match key {
+        match key.as_str() {
             "font_root" => {
+                if std::mem::replace(&mut seen_keys[0], true) {
+                    bail!("line {line_no}: duplicate key 'font_root'");
+                }
                 config.font_root = parse_toml_string(value)
                     .with_context(|| format!("line {line_no}: invalid string for 'font_root'"))?;
             }
             "avoid_system_fonts" => {
+                if std::mem::replace(&mut seen_keys[1], true) {
+                    bail!("line {line_no}: duplicate key 'avoid_system_fonts'");
+                }
                 config.avoid_system_fonts = parse_toml_bool(value).with_context(|| {
                     format!("line {line_no}: invalid boolean for 'avoid_system_fonts'")
                 })?;
             }
             "check_missing_glyphs" => {
+                if std::mem::replace(&mut seen_keys[2], true) {
+                    bail!("line {line_no}: duplicate key 'check_missing_glyphs'");
+                }
                 config.check_missing_glyphs = parse_toml_bool(value).with_context(|| {
                     format!("line {line_no}: invalid boolean for 'check_missing_glyphs'")
                 })?;
             }
             "skip_zero_duration_lines" => {
+                if std::mem::replace(&mut seen_keys[3], true) {
+                    bail!("line {line_no}: duplicate key 'skip_zero_duration_lines'");
+                }
                 config.skip_zero_duration_lines = parse_toml_bool(value).with_context(|| {
                     format!("line {line_no}: invalid boolean for 'skip_zero_duration_lines'")
                 })?;
@@ -176,6 +197,54 @@ fn parse_config_toml(content: &str) -> Result<GuiConfig> {
     }
 
     Ok(config)
+}
+
+fn is_toml_table_header(line: &str) -> bool {
+    let header = strip_inline_comment(line).trim();
+    header.starts_with('[') && header.ends_with(']') && header.len() >= 3
+}
+
+fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '=' => return Some((line[..idx].trim(), &line[idx + 1..])),
+                _ => {}
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_toml_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("empty key");
+    }
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        parse_toml_string(trimmed)
+    } else {
+        Ok(trimmed.to_owned())
+    }
 }
 
 fn parse_toml_bool(raw: &str) -> Result<bool> {
@@ -329,6 +398,27 @@ mod tests {
         let escaped = "font_root = \"D:\\\\\\u5B57\\u4F53\\U0001F4C1\"\n";
         let cfg_escaped = parse_config_toml(escaped)?;
         assert_eq!(cfg_escaped.font_root, "D:\\字体📁");
+        Ok(())
+    }
+
+    #[test]
+    fn supports_quoted_keys_ignores_unknown_sections_and_rejects_duplicate_keys() -> Result<()> {
+        let input = concat!(
+            "\"font_root\" = 'D:\\字体\\根路径'\n",
+            "'avoid_system_fonts' = false\n",
+            "\n",
+            "[future_section] # unknown table\n",
+            "font_root = \"should-not-override-root\"\n",
+            "avoid_system_fonts = true\n",
+        );
+        let cfg = parse_config_toml(input)?;
+        assert_eq!(cfg.font_root, r"D:\字体\根路径");
+        assert!(!cfg.avoid_system_fonts);
+
+        assert!(
+            parse_config_toml("avoid_system_fonts = true\navoid_system_fonts = false\n").is_err()
+        );
+        assert!(parse_config_toml("font_root = \"a\"\n\"font_root\" = \"b\"\n").is_err());
         Ok(())
     }
 

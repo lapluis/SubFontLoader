@@ -49,6 +49,7 @@ pub struct FontSpecRequest {
 pub fn normalize_font_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut pending_space = false;
+    let mut has_non_ascii = false;
 
     for ch in name.chars().filter(|&ch| ch != '\0').nfkc() {
         if ch.is_whitespace() {
@@ -64,16 +65,20 @@ pub fn normalize_font_name(name: &str) -> String {
         if ch.is_ascii() {
             out.push(ch.to_ascii_lowercase());
         } else {
-            for lower in ch.to_lowercase() {
-                out.push(lower);
-            }
+            has_non_ascii = true;
+            out.push(ch);
         }
     }
 
-    if let Some(stripped) = out.strip_prefix('@') {
-        stripped.trim_start().to_owned()
+    let lowered = if has_non_ascii {
+        out.to_lowercase()
     } else {
         out
+    };
+    if let Some(stripped) = lowered.strip_prefix('@') {
+        stripped.trim_start().to_owned()
+    } else {
+        lowered
     }
 }
 
@@ -164,6 +169,9 @@ mod tests {
         assert_eq!(normalize_font_name(" \0＠Ｆoo\0  Bar\0 "), "foo bar");
         assert_eq!(normalize_font_name("@\0SimHei\0"), "simhei");
         assert_eq!(normalize_font_name("@  SimHei  "), "simhei");
+        // Preserve contextual Unicode lowercasing (Greek final sigma) matching str::to_lowercase.
+        assert_eq!(normalize_font_name("ΟΣ"), "ος");
+        assert_eq!(normalize_font_name("ΟΣ"), normalize_font_name("ος"));
     }
 
     #[test]
