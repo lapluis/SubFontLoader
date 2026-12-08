@@ -9,8 +9,8 @@ use crate::{
     font::{
         analyze_font_file, is_family_name_id, is_gdi_family_name_id,
         style_match::{
-            SpecMatchCandidate, StyleCandidate, StyleMatchQuality, format_style_fallback_warning,
-            resolve_spec_with_fallbacks, select_style_candidates,
+            RealStyleIndex, SpecMatchCandidate, StyleCandidate, StyleMatchQuality,
+            format_style_fallback_warning, resolve_spec_with_fallbacks, select_style_candidates,
         },
     },
     model::{FontSpecRequest, WeightRequest, normalize_font_name},
@@ -80,9 +80,7 @@ pub struct SystemFontLibrary {
     pub faces: Vec<SystemFontFace>,
     alias_to_faces: HashMap<String, Vec<AliasFaceBinding>>,
     family_face_counts: HashMap<String, usize>,
-    real_bold_families: HashSet<String>,
-    real_italic_families: HashSet<String>,
-    real_bold_italic_families: HashSet<String>,
+    real_styles: RealStyleIndex,
 }
 
 impl SystemFontLibrary {
@@ -91,15 +89,15 @@ impl SystemFontLibrary {
     }
 
     pub fn has_real_bold_face(&self, base_family_norm: &str) -> bool {
-        self.real_bold_families.contains(base_family_norm)
+        self.real_styles.has_real_bold(base_family_norm)
     }
 
     pub fn has_real_italic_face(&self, base_family_norm: &str) -> bool {
-        self.real_italic_families.contains(base_family_norm)
+        self.real_styles.has_real_italic(base_family_norm)
     }
 
     pub fn has_real_bold_italic_face(&self, base_family_norm: &str) -> bool {
-        self.real_bold_italic_families.contains(base_family_norm)
+        self.real_styles.has_real_bold_italic(base_family_norm)
     }
 
     pub fn match_spec(
@@ -195,10 +193,7 @@ impl SystemFontLibrary {
 
             for face in analysis.faces {
                 let primary_family_norm = face
-                    .family_name
-                    .as_deref()
-                    .or(face.full_name.as_deref())
-                    .or(face.postscript_name.as_deref())
+                    .primary_family_name()
                     .map(normalize_font_name)
                     .unwrap_or_default();
                 let display_name = face
@@ -207,7 +202,7 @@ impl SystemFontLibrary {
                     .or_else(|| face.family_name.clone())
                     .or_else(|| face.postscript_name.clone())
                     .unwrap_or_else(|| font_path.display().to_string());
-                let weight_class = face.weight_class.unwrap_or(400);
+                let weight_class = face.weight_class;
                 let is_bold_face = face.is_bold || weight_class >= 600;
 
                 let face_idx = lib.faces.len();
@@ -264,13 +259,8 @@ impl SystemFontLibrary {
                 }
 
                 for fam_norm in face_family_norms {
-                    if is_bold_face && face.is_italic {
-                        lib.real_bold_italic_families.insert(fam_norm);
-                    } else if is_bold_face {
-                        lib.real_bold_families.insert(fam_norm);
-                    } else if face.is_italic {
-                        lib.real_italic_families.insert(fam_norm);
-                    }
+                    lib.real_styles
+                        .record_family(fam_norm, is_bold_face, face.is_italic);
                 }
             }
         }

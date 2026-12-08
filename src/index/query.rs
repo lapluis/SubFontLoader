@@ -10,10 +10,11 @@ use redb::{ReadOnlyMultimapTable, ReadOnlyTable, ReadableDatabase};
 
 use crate::{
     font::{
-        format_font_revision, is_family_name_id, is_gdi_family_name_id,
+        is_family_name_id, is_gdi_family_name_id,
         style_match::{
             NORMAL_WIDTH_CLASS, SpecMatchCandidate, StyleCandidate, StyleMatchQuality,
-            format_style_fallback_warning, resolve_spec_with_fallbacks, select_style_candidates,
+            format_duplicate_conflict_detail, format_style_fallback_warning,
+            resolve_spec_with_fallbacks, select_style_candidates,
         },
     },
     model::{FontSpecRequest, normalize_font_name},
@@ -30,7 +31,6 @@ use super::{
 pub struct FontMatch {
     pub requested_name: String,
     pub matched_name: String,
-    pub font_path: PathBuf,
     pub relative_path: String,
     pub name_id: u16,
 
@@ -51,23 +51,15 @@ pub struct DuplicateFontConflict {
     pub selected_path: PathBuf,
     pub selected_relative_path: String,
     pub selected_revision: u32,
-    pub selected_modified_at: i64,
-    pub skipped_files: Vec<(String, u32, i64)>,
+    pub skipped_files: Vec<(String, u32)>,
 }
 
 impl DuplicateFontConflict {
     pub fn detail_message(&self) -> String {
-        let skipped = self
-            .skipped_files
-            .iter()
-            .map(|(rel, rev, _)| format!("{rel} ({})", format_font_revision(*rev)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "Selected {} ({}) by higher version / newer timestamp; skipped duplicate(s): {}",
-            self.selected_relative_path,
-            format_font_revision(self.selected_revision),
-            skipped
+        format_duplicate_conflict_detail(
+            &self.selected_relative_path,
+            self.selected_revision,
+            &self.skipped_files,
         )
     }
 }
@@ -447,7 +439,6 @@ impl IndexQuerySession {
                     font_match: FontMatch {
                         requested_name: requested_name.to_owned(),
                         matched_name: name.name.clone(),
-                        font_path: font_path.clone(),
                         relative_path: relative_path.clone(),
                         name_id: name.name_id,
                         canonical_path: font_path,
@@ -498,11 +489,7 @@ fn build_duplicate_conflict(
     let mut skipped_files = Vec::new();
     for item in &sorted_competing[1..] {
         if seen_rel.insert(item.relative_path.to_lowercase()) {
-            skipped_files.push((
-                item.relative_path.clone(),
-                item.font_revision,
-                item.modified_at,
-            ));
+            skipped_files.push((item.relative_path.clone(), item.font_revision));
         }
     }
 
@@ -515,7 +502,6 @@ fn build_duplicate_conflict(
         selected_path: winner.canonical_path.clone(),
         selected_relative_path: winner.relative_path.clone(),
         selected_revision: winner.font_revision,
-        selected_modified_at: winner.modified_at,
         skipped_files,
     })
 }
@@ -687,7 +673,10 @@ mod tests {
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].relative_path, " Spaced Font.ttf");
-        assert_eq!(matches[0].font_path, root_path.join(" Spaced Font.ttf"));
+        assert_eq!(
+            matches[0].canonical_path,
+            root_path.join(" Spaced Font.ttf")
+        );
         assert_eq!(session.cached_record_count(), 1);
         Ok(())
     }

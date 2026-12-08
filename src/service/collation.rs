@@ -3,34 +3,34 @@ use std::{
     convert::Infallible,
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
-    time::UNIX_EPOCH,
+    sync::atomic::AtomicBool,
 };
 
 use anyhow::{Context, Result, bail};
 
 use crate::{
     font::{
-        self, format_font_revision,
+        self,
         glyphs::GlyphCoverageChecker,
         is_family_name_id, is_gdi_family_name_id,
         style_match::{
-            SpecMatchCandidate, StyleCandidate, StyleMatchQuality, format_style_fallback_warning,
+            RealStyleIndex, SpecMatchCandidate, StyleCandidate, StyleMatchQuality,
+            format_duplicate_conflict_detail, format_style_fallback_warning,
             resolve_spec_with_fallbacks, select_style_candidates,
         },
     },
-    index::IndexCancelledError,
     model::{FontSpecRequest, normalize_font_name},
     scanner::{self, CollationFontInput},
     subtitle::{self, RealStyleLookup, SubtitleAnalyzeOptions, SubtitleFileError},
 };
 
 use super::{
-    CheckWarning, CheckWarningKind, FailedFont,
+    CheckWarning, CheckWarningKind, FailedFont, check_cancelled,
     diagnostics::{
-        collect_subtitle_diagnostics_with_lookup, verify_glyph_coverage_with_checker_and_cancel,
+        GlyphCheckTarget, collect_subtitle_diagnostics_with_lookup,
+        verify_glyph_coverage_with_checker_and_cancel,
     },
-    push_unique_alias,
+    file_modified_nanos, push_unique_alias,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +74,6 @@ pub struct CollationOutcome {
     pub declared_but_unused_aliases: Vec<String>,
     pub failed_fonts: Vec<FailedFont>,
     pub failed_subtitle_files: Vec<SubtitleFileError>,
-    pub warnings: Vec<String>,
     pub check_warnings: Vec<CheckWarning>,
 }
 
@@ -171,70 +170,11 @@ where
 
     collect_subtitle_diagnostics_with_lookup(&font_report, &collection, &mut check_warnings);
 
-    let mut used_file_indices = HashSet::<usize>::new();
-    let mut used_by_file = BTreeMap::<usize, (Vec<String>, Vec<String>)>::new();
-    let mut matched_names = HashSet::<String>::new();
-    let mut missing_names = Vec::<String>::new();
-    let mut missing_seen = HashSet::<String>::new();
-    let mut seen_dup_keys = HashSet::<(String, String)>::new();
-    let mut seen_style_warns = HashSet::<String>::new();
-    let mut glyph_targets = Vec::<(FontSpecRequest, PathBuf, u32, String)>::new();
-
-    for spec in &font_report.required_specs {
-        match collection.match_spec(spec) {
-            Some(res) => {
-                matched_names.insert(spec.font_name.to_lowercase());
-                let file_idx = res.winner.file_idx;
-                used_file_indices.insert(file_idx);
-
-                let (aliases, requested_names) = used_by_file.entry(file_idx).or_default();
-                push_unique_alias(aliases, res.winner.matched_name.clone());
-                push_unique_alias(requested_names, spec.font_name.clone());
-
-                if let Some(dup_detail) = res.duplicate_detail {
-                    let dup_key = (
-                        spec.font_name.to_lowercase(),
-                        res.winner.display_path.clone(),
-                    );
-                    if seen_dup_keys.insert(dup_key) {
-                        check_warnings.push(CheckWarning {
-                            kind: CheckWarningKind::DuplicateFont,
-                            status: "Duplicate Font".to_owned(),
-                            item: spec.font_name.clone(),
-                            detail: dup_detail,
-                            location: res.winner.display_path.clone(),
-                        });
-                    }
-                }
-
-                if let Some(style_warn) = res.style_warning
-                    && seen_style_warns.insert(style_warn.clone())
-                {
-                    check_warnings.push(CheckWarning {
-                        kind: CheckWarningKind::FontCompatibility,
-                        status: "Style Fallback".to_owned(),
-                        item: spec.font_name.clone(),
-                        detail: style_warn,
-                        location: res.winner.display_path.clone(),
-                    });
-                }
-
-                glyph_targets.push((
-                    spec.clone(),
-                    res.winner.path.clone(),
-                    res.winner.face_index,
-                    spec.font_name.clone(),
-                ));
-            }
-            None => {
-                if missing_seen.insert(spec.font_name.to_lowercase()) {
-                    missing_names.push(spec.font_name.clone());
-                }
-            }
-        }
-    }
-
-    missing_names.retain(|name| !matched_names.contains(&name.to_lowercase()));
+    let (used_file_indices, mut used_by_file, missing_names, glyph_targets) = match_collation_specs(
+        &font_report.required_specs,
+        &collection,
+        &mut check_warnings,
+    );
 
     if options.check_missing_glyphs {
         verify_glyph_coverage_with_checker_and_cancel(
@@ -279,9 +219,90 @@ where
         declared_but_unused_aliases,
         failed_fonts,
         failed_subtitle_files: font_report.failed_files,
-        warnings: prepared.warnings,
         check_warnings,
     })
+}
+
+type CollationMatchOutput = (
+    HashSet<usize>,
+    BTreeMap<usize, (Vec<String>, Vec<String>)>,
+    Vec<String>,
+    Vec<GlyphCheckTarget>,
+);
+
+fn match_collation_specs(
+    required_specs: &std::collections::BTreeSet<FontSpecRequest>,
+    collection: &InMemoryFontCollection,
+    check_warnings: &mut Vec<CheckWarning>,
+) -> CollationMatchOutput {
+    let mut used_file_indices = HashSet::<usize>::new();
+    let mut used_by_file = BTreeMap::<usize, (Vec<String>, Vec<String>)>::new();
+    let mut matched_names = HashSet::<String>::new();
+    let mut missing_names = Vec::<String>::new();
+    let mut missing_seen = HashSet::<String>::new();
+    let mut seen_dup_keys = HashSet::<(String, String)>::new();
+    let mut seen_style_warns = HashSet::<String>::new();
+    let mut glyph_targets = Vec::<GlyphCheckTarget>::new();
+
+    for spec in required_specs {
+        let lower_name = spec.font_name.to_lowercase();
+        match collection.match_spec(spec) {
+            Some(res) => {
+                matched_names.insert(lower_name.clone());
+                let file_idx = res.winner.file_idx;
+                used_file_indices.insert(file_idx);
+
+                let (aliases, requested_names) = used_by_file.entry(file_idx).or_default();
+                push_unique_alias(aliases, res.winner.matched_name.clone());
+                push_unique_alias(requested_names, spec.font_name.clone());
+
+                if let Some(dup_detail) = res.duplicate_detail {
+                    let dup_key = (lower_name, res.winner.display_path.clone());
+                    if seen_dup_keys.insert(dup_key) {
+                        check_warnings.push(CheckWarning {
+                            kind: CheckWarningKind::DuplicateFont,
+                            status: "Duplicate Font".to_owned(),
+                            item: spec.font_name.clone(),
+                            detail: dup_detail,
+                            location: res.winner.display_path.clone(),
+                        });
+                    }
+                }
+
+                if let Some(style_warn) = res.style_warning
+                    && seen_style_warns.insert(style_warn.clone())
+                {
+                    check_warnings.push(CheckWarning {
+                        kind: CheckWarningKind::FontCompatibility,
+                        status: "Style Fallback".to_owned(),
+                        item: spec.font_name.clone(),
+                        detail: style_warn,
+                        location: res.winner.display_path.clone(),
+                    });
+                }
+
+                glyph_targets.push(GlyphCheckTarget {
+                    spec: spec.clone(),
+                    font_path: res.winner.path.clone(),
+                    face_index: res.winner.face_index,
+                    display_name: spec.font_name.clone(),
+                });
+            }
+            None => {
+                if missing_seen.insert(lower_name) {
+                    missing_names.push(spec.font_name.clone());
+                }
+            }
+        }
+    }
+
+    missing_names.retain(|name| !matched_names.contains(&name.to_lowercase()));
+    (
+        used_file_indices,
+        used_by_file,
+        missing_names,
+        glyph_targets,
+    )
 }
 
 struct ParsedFontFile {
@@ -345,9 +366,7 @@ struct InMemoryFontCollection {
     files: Vec<ParsedFontFile>,
     alias_entries: HashMap<String, Vec<IndexedFaceEntry>>,
     family_distinct_styles: HashMap<String, usize>,
-    real_bold_families: HashSet<String>,
-    real_italic_families: HashSet<String>,
-    real_bold_italic_families: HashSet<String>,
+    real_styles: RealStyleIndex,
 }
 
 impl InMemoryFontCollection {
@@ -368,13 +387,7 @@ impl InMemoryFontCollection {
 
         for (idx, input) in inputs.iter().enumerate() {
             check_cancelled(cancel)?;
-            let modified_at = fs::metadata(&input.path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-                .unwrap_or(0);
-
+            let modified_at = file_modified_nanos(&input.path);
             let analyzed = fs::read(&input.path)
                 .with_context(|| format!("failed to read font file {}", input.path.display()))
                 .and_then(|bytes| {
@@ -387,91 +400,7 @@ impl InMemoryFontCollection {
                     if let Some(checker) = glyph_checker.as_deref_mut() {
                         checker.cache_font_bytes(input.path.clone(), bytes);
                     }
-                    let mut summary_aliases = Vec::new();
-                    for face in &analysis.faces {
-                        if let Some(family) = &face.family_name {
-                            push_unique_alias(&mut summary_aliases, family.clone());
-                        } else if let Some(full) = &face.full_name {
-                            push_unique_alias(&mut summary_aliases, full.clone());
-                        } else {
-                            for alias in &face.aliases {
-                                push_unique_alias(&mut summary_aliases, alias.value.clone());
-                            }
-                        }
-                    }
-                    if summary_aliases.is_empty()
-                        && let Some(file_name) = input.path.file_name()
-                    {
-                        summary_aliases.push(file_name.to_string_lossy().into_owned());
-                    }
-
-                    let file_idx = collection.files.len();
-                    collection.files.push(ParsedFontFile {
-                        path: input.path.clone(),
-                        display_path: input.display_path.clone(),
-                        summary_aliases,
-                    });
-
-                    for face in analysis.faces {
-                        let primary_family_norm = face
-                            .family_name
-                            .as_deref()
-                            .or(face.full_name.as_deref())
-                            .or(face.postscript_name.as_deref())
-                            .map(normalize_font_name)
-                            .unwrap_or_default();
-                        let weight_class = face.weight_class.unwrap_or(400);
-                        let is_bold_face = face.is_bold || weight_class >= 600;
-
-                        if !primary_family_norm.is_empty() {
-                            family_styles
-                                .entry(primary_family_norm.clone())
-                                .or_default()
-                                .insert((weight_class, face.is_italic, face.width_class));
-                        }
-
-                        let mut seen_face_aliases = HashSet::<(String, bool, bool)>::new();
-                        for alias in face.aliases {
-                            let norm = normalize_font_name(&alias.value);
-                            if norm.is_empty() {
-                                continue;
-                            }
-                            let is_fam = is_family_name_id(alias.name_id);
-                            let is_gdi_fam = is_gdi_family_name_id(alias.name_id);
-                            if is_fam {
-                                if is_bold_face && face.is_italic {
-                                    collection.real_bold_italic_families.insert(norm.clone());
-                                } else if is_bold_face {
-                                    collection.real_bold_families.insert(norm.clone());
-                                } else if face.is_italic {
-                                    collection.real_italic_families.insert(norm.clone());
-                                }
-                            }
-
-                            if seen_face_aliases.insert((norm.clone(), is_fam, is_gdi_fam)) {
-                                collection.alias_entries.entry(norm).or_default().push(
-                                    IndexedFaceEntry {
-                                        file_idx,
-                                        path: input.path.clone(),
-                                        display_path: input.display_path.clone(),
-                                        face_index: face.face_index,
-                                        matched_name: alias.value,
-                                        primary_family_norm: primary_family_norm.clone(),
-                                        is_family_match: is_fam,
-                                        is_gdi_family_match: is_gdi_fam,
-                                        weight_class,
-                                        width_class: face.width_class,
-                                        is_bold: face.is_bold,
-                                        is_italic: face.is_italic,
-                                        num_glyphs: face.num_glyphs,
-                                        font_revision: face.font_revision,
-                                        modified_at,
-                                        has_cjk_name: face.has_cjk_name,
-                                    },
-                                );
-                            }
-                        }
-                    }
+                    collection.ingest_font_file(input, analysis, modified_at, &mut family_styles);
                 }
                 Err(error) => {
                     failed_fonts.push(FailedFont {
@@ -489,6 +418,76 @@ impl InMemoryFontCollection {
         }
 
         Ok((collection, failed_fonts))
+    }
+
+    fn ingest_font_file(
+        &mut self,
+        input: &CollationFontInput,
+        analysis: font::FontFileAnalysis,
+        modified_at: i64,
+        family_styles: &mut HashMap<String, HashSet<(u16, bool, u16)>>,
+    ) {
+        let summary_aliases = analysis.summary_aliases(&input.path);
+        let file_idx = self.files.len();
+        self.files.push(ParsedFontFile {
+            path: input.path.clone(),
+            display_path: input.display_path.clone(),
+            summary_aliases,
+        });
+
+        for face in analysis.faces {
+            let primary_family_norm = face
+                .primary_family_name()
+                .map(normalize_font_name)
+                .unwrap_or_default();
+            let weight_class = face.weight_class;
+            let is_bold_face = face.is_bold || weight_class >= 600;
+
+            if !primary_family_norm.is_empty() {
+                family_styles
+                    .entry(primary_family_norm.clone())
+                    .or_default()
+                    .insert((weight_class, face.is_italic, face.width_class));
+            }
+
+            let mut seen_face_aliases = HashSet::<(String, bool, bool)>::new();
+            for alias in face.aliases {
+                let norm = normalize_font_name(&alias.value);
+                if norm.is_empty() {
+                    continue;
+                }
+                let is_fam = is_family_name_id(alias.name_id);
+                let is_gdi_fam = is_gdi_family_name_id(alias.name_id);
+                if is_fam {
+                    self.real_styles
+                        .record_family(norm.clone(), is_bold_face, face.is_italic);
+                }
+
+                if seen_face_aliases.insert((norm.clone(), is_fam, is_gdi_fam)) {
+                    self.alias_entries
+                        .entry(norm)
+                        .or_default()
+                        .push(IndexedFaceEntry {
+                            file_idx,
+                            path: input.path.clone(),
+                            display_path: input.display_path.clone(),
+                            face_index: face.face_index,
+                            matched_name: alias.value,
+                            primary_family_norm: primary_family_norm.clone(),
+                            is_family_match: is_fam,
+                            is_gdi_family_match: is_gdi_fam,
+                            weight_class,
+                            width_class: face.width_class,
+                            is_bold: face.is_bold,
+                            is_italic: face.is_italic,
+                            num_glyphs: face.num_glyphs,
+                            font_revision: face.font_revision,
+                            modified_at,
+                            has_cjk_name: face.has_cjk_name,
+                        });
+                }
+            }
+        }
     }
 
     fn match_spec(&self, req: &FontSpecRequest) -> Option<InMemorySpecMatch> {
@@ -603,20 +602,12 @@ impl RealStyleLookup for InMemoryFontCollection {
         if norm.is_empty() {
             return false;
         }
-        match (need_bold, need_italic) {
-            (true, true) => self.real_bold_italic_families.contains(&norm),
-            (true, false) => self.real_bold_families.contains(&norm),
-            (false, true) => self.real_italic_families.contains(&norm),
-            (false, false) => self.alias_entries.contains_key(&norm),
+        if !need_bold && !need_italic {
+            return self.alias_entries.contains_key(&norm);
         }
+        self.real_styles
+            .has_real_style(&norm, need_bold, need_italic)
     }
-}
-
-fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(IndexCancelledError.into());
-    }
-    Ok(())
 }
 
 fn build_duplicate_detail(sorted_competing: &[IndexedFaceEntry]) -> Option<String> {
@@ -631,11 +622,7 @@ fn build_duplicate_detail(sorted_competing: &[IndexedFaceEntry]) -> Option<Strin
     let mut skipped = Vec::new();
     for item in &sorted_competing[1..] {
         if seen_paths.insert(item.display_path.to_lowercase()) {
-            skipped.push(format!(
-                "{} ({})",
-                item.display_path,
-                format_font_revision(item.font_revision)
-            ));
+            skipped.push((item.display_path.clone(), item.font_revision));
         }
     }
 
@@ -643,11 +630,10 @@ fn build_duplicate_detail(sorted_competing: &[IndexedFaceEntry]) -> Option<Strin
         return None;
     }
 
-    Some(format!(
-        "Selected {} ({}) by higher version / newer timestamp; skipped duplicate(s): {}",
-        winner.display_path,
-        format_font_revision(winner.font_revision),
-        skipped.join(", ")
+    Some(format_duplicate_conflict_detail(
+        &winner.display_path,
+        winner.font_revision,
+        &skipped,
     ))
 }
 

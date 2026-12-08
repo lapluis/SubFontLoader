@@ -1,6 +1,72 @@
-use crate::model::{FontSpecRequest, WeightRequest, normalize_font_name};
+use std::collections::HashSet;
+
+use crate::{
+    font::format_font_revision,
+    model::{FontSpecRequest, WeightRequest, normalize_font_name},
+};
 
 pub const NORMAL_WIDTH_CLASS: u16 = 5;
+
+#[derive(Debug, Default)]
+pub struct RealStyleIndex {
+    bold_families: HashSet<String>,
+    italic_families: HashSet<String>,
+    bold_italic_families: HashSet<String>,
+}
+
+impl RealStyleIndex {
+    pub fn record_family(&mut self, family_norm: String, is_bold_face: bool, is_italic: bool) {
+        if is_bold_face && is_italic {
+            self.bold_italic_families.insert(family_norm);
+        } else if is_bold_face {
+            self.bold_families.insert(family_norm);
+        } else if is_italic {
+            self.italic_families.insert(family_norm);
+        }
+    }
+
+    pub fn has_real_bold(&self, base_family_norm: &str) -> bool {
+        self.bold_families.contains(base_family_norm)
+    }
+
+    pub fn has_real_italic(&self, base_family_norm: &str) -> bool {
+        self.italic_families.contains(base_family_norm)
+    }
+
+    pub fn has_real_bold_italic(&self, base_family_norm: &str) -> bool {
+        self.bold_italic_families.contains(base_family_norm)
+    }
+
+    pub fn has_real_style(
+        &self,
+        base_family_norm: &str,
+        need_bold: bool,
+        need_italic: bool,
+    ) -> bool {
+        match (need_bold, need_italic) {
+            (true, true) => self.has_real_bold_italic(base_family_norm),
+            (true, false) => self.has_real_bold(base_family_norm),
+            (false, true) => self.has_real_italic(base_family_norm),
+            (false, false) => false,
+        }
+    }
+}
+
+pub fn format_duplicate_conflict_detail(
+    selected_label: &str,
+    selected_revision: u32,
+    skipped: &[(String, u32)],
+) -> String {
+    let skipped_text = skipped
+        .iter()
+        .map(|(label, rev)| format!("{label} ({})", format_font_revision(*rev)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Selected {selected_label} ({}) by higher version / newer timestamp; skipped duplicate(s): {skipped_text}",
+        format_font_revision(selected_revision),
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StyleCandidate {
@@ -80,19 +146,21 @@ pub fn select_style_candidates(
         });
     }
 
-    let single = distinct_styles == 1;
-    let min_weight = candidates
-        .iter()
-        .map(|c| c.weight_class)
-        .min()
-        .unwrap_or(400);
-    let max_weight = candidates
-        .iter()
-        .map(|c| c.weight_class)
-        .max()
-        .unwrap_or(400);
-    let had_italic = candidates.iter().any(|c| c.is_italic);
-    let had_true_bold = candidates.iter().any(|c| c.is_bold);
+    let stats = FamilyStats {
+        single: distinct_styles == 1,
+        min_weight: candidates
+            .iter()
+            .map(|c| c.weight_class)
+            .min()
+            .unwrap_or(400),
+        max_weight: candidates
+            .iter()
+            .map(|c| c.weight_class)
+            .max()
+            .unwrap_or(400),
+        had_italic: candidates.iter().any(|c| c.is_italic),
+        had_true_bold: candidates.iter().any(|c| c.is_bold),
+    };
 
     let target_weight = weight_req.target_weight();
     let mut ordered = candidates.to_vec();
@@ -111,11 +179,7 @@ pub fn select_style_candidates(
             candidate,
             weight_req,
             italic_req,
-            single,
-            min_weight,
-            max_weight,
-            had_italic,
-            had_true_bold,
+            stats,
             &mut faux_bold_ineffective,
         ) {
             let winning_face = winning_face_key(candidate);
@@ -283,39 +347,43 @@ fn winning_face_key(candidate: &StyleCandidate) -> (u16, bool, bool, bool, u16) 
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn is_style_match(
-    candidate: &StyleCandidate,
-    weight_req: WeightRequest,
-    italic_req: bool,
+#[derive(Clone, Copy)]
+struct FamilyStats {
     single: bool,
     min_weight: u16,
     max_weight: u16,
     had_italic: bool,
     had_true_bold: bool,
+}
+
+fn is_style_match(
+    candidate: &StyleCandidate,
+    weight_req: WeightRequest,
+    italic_req: bool,
+    stats: FamilyStats,
     faux_bold_ineffective: &mut bool,
 ) -> bool {
     let bold_match = match weight_req {
         WeightRequest::Regular => {
-            if single {
+            if stats.single {
                 true
-            } else if had_true_bold {
+            } else if stats.had_true_bold {
                 !candidate.is_bold
-            } else if min_weight < 550 {
+            } else if stats.min_weight < 550 {
                 candidate.weight_class < 550
             } else {
                 true
             }
         }
         WeightRequest::Bold => {
-            if single {
+            if stats.single {
                 if candidate.weight_class >= 550 && !candidate.is_bold {
                     *faux_bold_ineffective = true;
                 }
                 true
-            } else if had_true_bold {
+            } else if stats.had_true_bold {
                 candidate.is_bold
-            } else if max_weight >= 550 {
+            } else if stats.max_weight >= 550 {
                 candidate.weight_class >= 550
             } else {
                 true
@@ -325,7 +393,7 @@ fn is_style_match(
     };
 
     let italic_match = if italic_req {
-        if candidate.is_italic || single || !had_italic {
+        if candidate.is_italic || stats.single || !stats.had_italic {
             true
         } else {
             candidate.num_glyphs >= 6000 || candidate.has_cjk_name

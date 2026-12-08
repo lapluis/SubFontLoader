@@ -156,17 +156,14 @@ pub(super) fn collect_face_records(analysis: &FontFileAnalysis) -> Vec<FontFaceI
         .iter()
         .map(|face| {
             let primary_family_norm = face
-                .family_name
-                .as_deref()
-                .or(face.full_name.as_deref())
-                .or(face.postscript_name.as_deref())
+                .primary_family_name()
                 .map(normalize_font_name)
                 .unwrap_or_default();
 
             FontFaceIndexRecord {
                 face_index: face.face_index,
                 primary_family_norm,
-                weight_class: face.weight_class.unwrap_or(400),
+                weight_class: face.weight_class,
                 width_class: face.width_class,
                 is_bold: face.is_bold,
                 is_italic: face.is_italic,
@@ -396,10 +393,9 @@ mod tests {
             faces: vec![FontFaceAnalysis {
                 face_index: 0,
                 family_name: Some("Test Sans".to_owned()),
-                subfamily_name: Some("Regular".to_owned()),
                 full_name: Some("Test Sans".to_owned()),
                 postscript_name: None,
-                weight_class: Some(400),
+                weight_class: 400,
                 width_class: 5,
                 is_bold: false,
                 is_italic: false,
@@ -411,22 +407,16 @@ mod tests {
                     FontName {
                         name_id: name_id::FAMILY,
                         platform_id: 1, // Mac
-                        encoding_id: 0,
-                        language_id: 0,
                         value: "test sans".to_owned(),
                     },
                     FontName {
                         name_id: name_id::FAMILY,
                         platform_id: 3, // Windows (should win)
-                        encoding_id: 1,
-                        language_id: 0x0409,
                         value: "Test Sans".to_owned(),
                     },
                     FontName {
                         name_id: name_id::SUBFAMILY,
                         platform_id: 3,
-                        encoding_id: 1,
-                        language_id: 0x0409,
                         value: "Regular".to_owned(),
                     },
                 ],

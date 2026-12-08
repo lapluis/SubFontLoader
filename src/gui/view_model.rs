@@ -887,7 +887,6 @@ mod tests {
         FontMatch {
             requested_name: matched_name.to_owned(),
             matched_name: matched_name.to_owned(),
-            font_path: path.to_path_buf(),
             relative_path: path.display().to_string(),
             name_id: 0,
             canonical_path: path.to_path_buf(),

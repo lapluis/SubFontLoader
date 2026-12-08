@@ -121,11 +121,22 @@ fn subtitle_warning_to_check_warning(path: &Path, warn: &SubtitleWarning) -> Che
     }
 }
 
-type CharFileLinesMap = BTreeMap<char, BTreeMap<PathBuf, BTreeSet<usize>>>;
+pub(super) struct GlyphCheckTarget {
+    pub spec: FontSpecRequest,
+    pub font_path: PathBuf,
+    pub face_index: u32,
+    pub display_name: String,
+}
+
+struct MissingGlyphAggregate {
+    font_path: PathBuf,
+    chars: BTreeSet<char>,
+    file_lines: BTreeMap<PathBuf, BTreeSet<usize>>,
+}
 
 pub(super) fn verify_glyph_coverage_with_cancel(
     report: &subtitle::SubtitleFontReport,
-    targets: &[(FontSpecRequest, PathBuf, u32, String)],
+    targets: &[GlyphCheckTarget],
     cancel: &AtomicBool,
     out: &mut Vec<CheckWarning>,
 ) -> Result<()> {
@@ -135,40 +146,41 @@ pub(super) fn verify_glyph_coverage_with_cancel(
 
 pub(super) fn verify_glyph_coverage_with_checker_and_cancel(
     report: &subtitle::SubtitleFontReport,
-    targets: &[(FontSpecRequest, PathBuf, u32, String)],
+    targets: &[GlyphCheckTarget],
     checker: &mut GlyphCoverageChecker,
     cancel: &AtomicBool,
     out: &mut Vec<CheckWarning>,
 ) -> Result<()> {
-    // Aggregate missing characters per font name across its specs: font_name -> char -> sub_path -> lines
-    let mut missing_by_font: BTreeMap<String, (PathBuf, CharFileLinesMap)> = BTreeMap::new();
+    let mut missing_by_font: BTreeMap<String, MissingGlyphAggregate> = BTreeMap::new();
     let mut no_cmap_fonts = BTreeSet::<String>::new();
     let mut read_failed_fonts = HashSet::<(String, PathBuf)>::new();
 
-    for (spec, font_path, face_index, display_name) in targets {
+    for target in targets {
         if cancel.load(Ordering::Relaxed) {
             return Err(IndexCancelledError.into());
         }
-        let Some(char_locs) = report.spec_char_locations.get(spec) else {
+        let Some(char_locs) = report.spec_char_locations.get(&target.spec) else {
             continue;
         };
         if char_locs.is_empty() {
             continue;
         }
 
-        match checker.check_chars(font_path, *face_index, char_locs.keys()) {
-            FaceGlyphCheck::Supported { missing } => {
-                if missing.is_empty() {
-                    continue;
-                }
+        match checker.check_chars(&target.font_path, target.face_index, char_locs.keys()) {
+            FaceGlyphCheck::Supported { missing } if !missing.is_empty() => {
                 let entry = missing_by_font
-                    .entry(display_name.clone())
-                    .or_insert_with(|| (font_path.clone(), BTreeMap::new()));
+                    .entry(target.display_name.clone())
+                    .or_insert_with(|| MissingGlyphAggregate {
+                        font_path: target.font_path.clone(),
+                        chars: BTreeSet::new(),
+                        file_lines: BTreeMap::new(),
+                    });
                 for ch in missing {
+                    entry.chars.insert(ch);
                     if let Some(per_file) = char_locs.get(&ch) {
-                        let target_file_map = entry.1.entry(ch).or_default();
                         for (sub_path, lines) in per_file {
-                            target_file_map
+                            entry
+                                .file_lines
                                 .entry(sub_path.clone())
                                 .or_default()
                                 .extend(lines.iter().copied());
@@ -176,78 +188,79 @@ pub(super) fn verify_glyph_coverage_with_checker_and_cancel(
                     }
                 }
             }
+            FaceGlyphCheck::Supported { .. } => {}
             FaceGlyphCheck::NoCharacterInfo => {
-                if no_cmap_fonts.insert(display_name.to_lowercase()) {
+                if no_cmap_fonts.insert(target.display_name.to_lowercase()) {
                     out.push(CheckWarning {
                         kind: CheckWarningKind::NoCharacterInfo,
                         status: "No Char Map".to_owned(),
-                        item: display_name.clone(),
+                        item: target.display_name.clone(),
                         detail: "Font face contains no usable Unicode character map (cmap)"
                             .to_owned(),
-                        location: font_path.display().to_string(),
+                        location: target.font_path.display().to_string(),
                     });
                 }
             }
             FaceGlyphCheck::ReadFailed(error) => {
-                if read_failed_fonts.insert((display_name.to_lowercase(), font_path.clone())) {
+                if read_failed_fonts
+                    .insert((target.display_name.to_lowercase(), target.font_path.clone()))
+                {
                     out.push(CheckWarning {
                         kind: CheckWarningKind::InputOrIndex,
                         status: "Font Read Error".to_owned(),
-                        item: display_name.clone(),
+                        item: target.display_name.clone(),
                         detail: format!("Failed to read font for glyph check: {error}"),
-                        location: font_path.display().to_string(),
+                        location: target.font_path.display().to_string(),
                     });
                 }
             }
         }
     }
 
-    for (font_name, (font_path, char_map)) in missing_by_font {
-        let chars_str: String = char_map.keys().collect();
-        let char_count = char_map.len();
-
-        let mut file_lines: BTreeMap<PathBuf, BTreeSet<usize>> = BTreeMap::new();
-        for per_file in char_map.values() {
-            for (sub_path, lines) in per_file {
-                file_lines
-                    .entry(sub_path.clone())
-                    .or_default()
-                    .extend(lines.iter().copied());
-            }
-        }
-
-        let loc_summary = file_lines
-            .iter()
-            .take(3)
-            .map(|(sub_path, lines)| {
-                let l_str = lines
-                    .iter()
-                    .take(5)
-                    .map(|l| format!("#{l}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let suffix = if lines.len() > 5 { ", ..." } else { "" };
-                format!("{} ({l_str}{suffix})", file_label(sub_path))
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let more_files = if file_lines.len() > 3 {
-            format!(" (+{} file(s))", file_lines.len() - 3)
-        } else {
-            String::new()
-        };
-
-        out.push(CheckWarning {
-            kind: CheckWarningKind::MissingGlyphs,
-            status: "Missing Chars".to_owned(),
-            item: font_name,
-            detail: format!(
-                "Lack of {char_count} character(s): 「{chars_str}」 — {loc_summary}{more_files}"
-            ),
-            location: font_path.display().to_string(),
-        });
+    for (font_name, aggregate) in missing_by_font {
+        out.push(format_missing_glyph_warning(font_name, aggregate));
     }
     Ok(())
+}
+
+fn format_missing_glyph_warning(
+    font_name: String,
+    aggregate: MissingGlyphAggregate,
+) -> CheckWarning {
+    let chars_str: String = aggregate.chars.iter().collect();
+    let char_count = aggregate.chars.len();
+
+    let loc_summary = aggregate
+        .file_lines
+        .iter()
+        .take(3)
+        .map(|(sub_path, lines)| {
+            let l_str = lines
+                .iter()
+                .take(5)
+                .map(|l| format!("#{l}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = if lines.len() > 5 { ", ..." } else { "" };
+            format!("{} ({l_str}{suffix})", file_label(sub_path))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let more_files = if aggregate.file_lines.len() > 3 {
+        format!(" (+{} file(s))", aggregate.file_lines.len() - 3)
+    } else {
+        String::new()
+    };
+
+    CheckWarning {
+        kind: CheckWarningKind::MissingGlyphs,
+        status: "Missing Chars".to_owned(),
+        item: font_name,
+        detail: format!(
+            "Lack of {char_count} character(s): 「{chars_str}」 — {loc_summary}{more_files}"
+        ),
+        location: aggregate.font_path.display().to_string(),
+    }
 }
 
 fn format_sub_location(path: &Path, line: Option<usize>) -> String {

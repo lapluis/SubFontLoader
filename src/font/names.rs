@@ -40,9 +40,6 @@ pub fn is_gdi_family_name_id(name_id: u16) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontAlias {
     pub name_id: u16,
-    pub platform_id: String,
-    pub encoding_id: u16,
-    pub language_id: u16,
     pub value: String,
 }
 
@@ -50,8 +47,6 @@ pub struct FontAlias {
 pub struct FontName {
     pub name_id: u16,
     pub platform_id: u16,
-    pub encoding_id: u16,
-    pub language_id: u16,
     pub value: String,
 }
 
@@ -59,10 +54,9 @@ pub struct FontName {
 pub struct FontFaceAnalysis {
     pub face_index: u32,
     pub family_name: Option<String>,
-    pub subfamily_name: Option<String>,
     pub full_name: Option<String>,
     pub postscript_name: Option<String>,
-    pub weight_class: Option<u16>,
+    pub weight_class: u16,
     pub width_class: u16,
     pub is_bold: bool,
     pub is_italic: bool,
@@ -73,10 +67,42 @@ pub struct FontFaceAnalysis {
     pub aliases: Vec<FontAlias>,
 }
 
+impl FontFaceAnalysis {
+    pub fn primary_family_name(&self) -> Option<&str> {
+        self.family_name
+            .as_deref()
+            .or(self.full_name.as_deref())
+            .or(self.postscript_name.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontFileAnalysis {
     pub path: PathBuf,
     pub faces: Vec<FontFaceAnalysis>,
+}
+
+impl FontFileAnalysis {
+    pub fn summary_aliases(&self, fallback_path: &Path) -> Vec<String> {
+        let mut aliases = Vec::new();
+        for face in &self.faces {
+            if let Some(family) = &face.family_name {
+                push_unique(&mut aliases, family);
+            } else if let Some(full) = &face.full_name {
+                push_unique(&mut aliases, full);
+            } else {
+                for alias in &face.aliases {
+                    push_unique(&mut aliases, &alias.value);
+                }
+            }
+        }
+        if aliases.is_empty()
+            && let Some(file_name) = fallback_path.file_name()
+        {
+            aliases.push(file_name.to_string_lossy().into_owned());
+        }
+        aliases
+    }
 }
 
 pub fn analyze_font_file(path: &Path) -> Result<FontFileAnalysis> {
@@ -180,16 +206,16 @@ fn decode_legacy_windows_name(bytes: &[u8], encoding: &'static Encoding) -> Opti
 }
 
 fn is_usable_name(value: &str) -> bool {
-    let cleaned: String = value.chars().filter(|&ch| ch != '\0').collect();
-    let trimmed = cleaned.trim();
-
-    if trimmed.is_empty() {
-        return false;
+    let mut has_non_ws = false;
+    for ch in value.chars().filter(|&ch| ch != '\0') {
+        if ch == '\u{FFFD}' || (ch.is_control() && !ch.is_whitespace()) {
+            return false;
+        }
+        if !ch.is_whitespace() {
+            has_non_ws = true;
+        }
     }
-
-    !trimmed
-        .chars()
-        .any(|ch| ch == '\u{FFFD}' || (ch.is_control() && !ch.is_whitespace()))
+    has_non_ws
 }
 
 fn analyze_face(face_index: u32, face: &Face<'_>) -> FontFaceAnalysis {
@@ -198,7 +224,6 @@ fn analyze_face(face_index: u32, face: &Face<'_>) -> FontFaceAnalysis {
     let mut aliases = Vec::new();
     let mut name_records = Vec::new();
     let mut family_name = None;
-    let mut subfamily_name = None;
     let mut full_name = None;
     let mut postscript_name = None;
     let mut version_string = None;
@@ -234,7 +259,6 @@ fn analyze_face(face_index: u32, face: &Face<'_>) -> FontFaceAnalysis {
                 }
             }
             name_id::SUBFAMILY | name_id::TYPOGRAPHIC_SUBFAMILY | name_id::WWS_SUBFAMILY => {
-                prefer_name(&mut subfamily_name, &name, &value);
                 if let Some(pid) = platform_id_value(name.platform_id) {
                     push_unique(
                         subfamilies_by_lang
@@ -271,8 +295,6 @@ fn analyze_face(face_index: u32, face: &Face<'_>) -> FontFaceAnalysis {
                 name_records.push(FontName {
                     name_id: name.name_id,
                     platform_id,
-                    encoding_id: name.encoding_id,
-                    language_id: name.language_id,
                     value: value.clone(),
                 });
             }
@@ -289,27 +311,62 @@ fn analyze_face(face_index: u32, face: &Face<'_>) -> FontFaceAnalysis {
 
         aliases.push(FontAlias {
             name_id: name.name_id,
-            platform_id: platform_id_name(name.platform_id).to_owned(),
-            encoding_id: name.encoding_id,
-            language_id: name.language_id,
             value,
         });
     }
 
+    synthesize_full_name_aliases(
+        &families_by_lang,
+        &subfamilies_by_lang,
+        &mut existing_full_lower,
+        &mut seen_name_records,
+        &mut seen,
+        &mut name_records,
+        &mut aliases,
+    );
+
+    let font_revision = extract_font_revision(face, version_string.as_deref());
+
+    FontFaceAnalysis {
+        face_index,
+        family_name: family_name.map(|(_, value)| value),
+        full_name: full_name.map(|(_, value)| value),
+        postscript_name: postscript_name.map(|(_, value)| value),
+        weight_class: face.weight().to_number(),
+        width_class: face.width().to_number(),
+        is_bold: face.is_bold(),
+        is_italic: face.is_italic() || face.is_oblique(),
+        num_glyphs: face.number_of_glyphs(),
+        font_revision,
+        has_cjk_name,
+        name_records,
+        aliases,
+    }
+}
+
+fn synthesize_full_name_aliases(
+    families_by_lang: &BTreeMap<(u16, u16, u16), Vec<String>>,
+    subfamilies_by_lang: &BTreeMap<(u16, u16, u16), Vec<String>>,
+    existing_full_lower: &mut HashSet<String>,
+    seen_name_records: &mut HashSet<(u16, u16, u16, u16, String)>,
+    seen_aliases: &mut HashSet<(u16, String)>,
+    name_records: &mut Vec<FontName>,
+    aliases: &mut Vec<FontAlias>,
+) {
     // Synthesize "<Family> <Subfamily>" full-name aliases for non-regular subfamilies
     // (both same-locale and localized-family + en-US subfamily, matching GDI/WPF selection).
     let en_us_subfamilies = subfamilies_by_lang
         .get(&(3, 1, 0x0409))
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
-    for (&(pid, eid, lid), fams) in &families_by_lang {
+    for (&(pid, eid, lid), fams) in families_by_lang {
         let mut candidate_subs = subfamilies_by_lang
             .get(&(pid, eid, lid))
             .cloned()
             .unwrap_or_default();
         if pid == 3 && lid != 0x0409 {
-            for en_sub in &en_us_subfamilies {
+            for en_sub in en_us_subfamilies {
                 push_unique(&mut candidate_subs, en_sub);
             }
         }
@@ -330,42 +387,18 @@ fn analyze_face(face_index: u32, face: &Face<'_>) -> FontFaceAnalysis {
                     name_records.push(FontName {
                         name_id: name_id::FULL_NAME,
                         platform_id: pid,
-                        encoding_id: eid,
-                        language_id: lid,
                         value: combined.clone(),
                     });
                 }
 
-                if seen.insert((name_id::FULL_NAME, lower)) {
+                if seen_aliases.insert((name_id::FULL_NAME, lower)) {
                     aliases.push(FontAlias {
                         name_id: name_id::FULL_NAME,
-                        platform_id: platform_id_from_u16(pid).to_owned(),
-                        encoding_id: eid,
-                        language_id: lid,
                         value: combined,
                     });
                 }
             }
         }
-    }
-
-    let font_revision = extract_font_revision(face, version_string.as_deref());
-
-    FontFaceAnalysis {
-        face_index,
-        family_name: family_name.map(|(_, value)| value),
-        subfamily_name: subfamily_name.map(|(_, value)| value),
-        full_name: full_name.map(|(_, value)| value),
-        postscript_name: postscript_name.map(|(_, value)| value),
-        weight_class: Some(face.weight().to_number()),
-        width_class: face.width().to_number(),
-        is_bold: face.is_bold(),
-        is_italic: face.is_italic() || face.is_oblique(),
-        num_glyphs: face.number_of_glyphs(),
-        font_revision,
-        has_cjk_name,
-        name_records,
-        aliases,
     }
 }
 
@@ -483,25 +516,6 @@ fn name_priority(name: &Name<'_>) -> u8 {
     };
 
     platform_priority * 10 + name_priority
-}
-
-fn platform_id_name(platform_id: PlatformId) -> &'static str {
-    match platform_id {
-        PlatformId::Unicode => "Unicode",
-        PlatformId::Macintosh => "Macintosh",
-        PlatformId::Iso => "ISO",
-        PlatformId::Windows => "Windows",
-        PlatformId::Custom => "Custom",
-    }
-}
-
-fn platform_id_from_u16(platform_id: u16) -> &'static str {
-    match platform_id {
-        0 => "Unicode",
-        1 => "Macintosh",
-        3 => "Windows",
-        _ => "Other",
-    }
 }
 
 fn platform_id_value(platform_id: PlatformId) -> Option<u16> {

@@ -25,7 +25,9 @@ use crate::{
     subtitle::{self, SubtitleAnalyzeOptions, SubtitleFileError},
 };
 
-use diagnostics::{collect_subtitle_diagnostics, file_label, verify_glyph_coverage_with_cancel};
+use diagnostics::{
+    GlyphCheckTarget, collect_subtitle_diagnostics, file_label, verify_glyph_coverage_with_cancel,
+};
 
 pub use crate::{
     font_loader::{FailedFont, LoadSummary, LoadedFont, UnloadSummary},
@@ -33,8 +35,9 @@ pub use crate::{
         FontIndexInspection, FontMatch, IndexProgress, ResolveReport, ResolvedFont, ScanSummary,
         invalidate_system_font_library, is_index_cancelled,
     },
-    model::normalize_font_name,
+    model::{normalize_font_name, strip_windows_verbatim_prefix},
     scanner::DroppedInputKind,
+    subtitle::SubtitleFileError as ServiceSubtitleFileError,
 };
 pub use collation::{
     CollationOptions, CollationOutcome, CollationUnusedFontFile, CollationUsedFontFile,
@@ -47,11 +50,20 @@ pub fn is_operation_cancelled(error: &anyhow::Error) -> bool {
     is_index_cancelled(error) || is_font_load_cancelled(error)
 }
 
-fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+pub(super) fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(IndexCancelledError.into());
     }
     Ok(())
+}
+
+pub(super) fn file_modified_nanos(path: &Path) -> i64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,7 +124,6 @@ pub struct SubtitleLoadOutcome {
     pub resolve_report: ResolveReport,
     pub load_summary: LoadSummary,
     pub failed_subtitle_files: Vec<SubtitleFileError>,
-    pub warnings: Vec<String>,
     pub check_warnings: Vec<CheckWarning>,
 }
 
@@ -357,158 +368,12 @@ where
         &mut check_warnings,
     );
 
-    let mut system_aliases_set = BTreeSet::<String>::new();
-    let mut locally_loaded_names = HashSet::<String>::new();
-    let mut matched_by_name: BTreeMap<String, Vec<FontMatch>> = BTreeMap::new();
-    let mut missing_names = Vec::<String>::new();
-    let mut missing_seen = HashSet::<String>::new();
-    let mut duplicate_conflicts = Vec::new();
-    let mut seen_dup_keys = HashSet::<(String, String)>::new();
-    let mut seen_style_warns = HashSet::<String>::new();
-    let mut glyph_targets = Vec::<(FontSpecRequest, PathBuf, u32, String)>::new();
-
-    for spec in &font_report.required_specs {
-        let local_res = query_session.match_spec(spec)?;
-
-        if let Some(sys_lib) = system_lib.as_deref()
-            && let Some(sys_match) =
-                sys_lib.match_spec(&spec.font_name, spec.weight, spec.is_italic)
-        {
-            // Only let a local face override a system font if system lacked the exact style
-            // (e.g. Windows only has Regular, while local library has a real Bold/Italic face).
-            let prefer_local = sys_match.quality < StyleMatchQuality::ExactFace
-                && local_res
-                    .as_ref()
-                    .is_some_and(|local| local.quality > sys_match.quality);
-
-            if !prefer_local {
-                if sys_match.faux_bold_ineffective {
-                    let msg = format!(
-                        "Font '{}' uses \\b1 on heavy system face '{}' (weight {}), which cannot synthesize faux bold",
-                        spec.font_name, sys_match.face.display_name, sys_match.face.weight_class
-                    );
-                    if seen_style_warns.insert(msg.clone()) {
-                        check_warnings.push(CheckWarning {
-                            kind: CheckWarningKind::FontCompatibility,
-                            status: "Font Compat".to_owned(),
-                            item: spec.font_name.clone(),
-                            detail: msg,
-                            location: "Windows Fonts".to_owned(),
-                        });
-                    }
-                } else if let Some(style_warn) = sys_match.style_warning
-                    && seen_style_warns.insert(style_warn.clone())
-                {
-                    check_warnings.push(CheckWarning {
-                        kind: CheckWarningKind::FontCompatibility,
-                        status: "Style Fallback".to_owned(),
-                        item: spec.font_name.clone(),
-                        detail: style_warn,
-                        location: "Windows Fonts".to_owned(),
-                    });
-                }
-                insert_ci_vec_or_set(&mut system_aliases_set, &spec.font_name);
-                glyph_targets.push((
-                    spec.clone(),
-                    sys_match.face.path.clone(),
-                    sys_match.face.face_index,
-                    spec.font_name.clone(),
-                ));
-                continue;
-            }
-        }
-
-        match local_res {
-            Some(res) => {
-                locally_loaded_names.insert(spec.font_name.to_lowercase());
-                if let Some(conflict) = res.duplicate_conflict {
-                    let dup_key = (
-                        spec.font_name.to_lowercase(),
-                        conflict.selected_relative_path.clone(),
-                    );
-                    if seen_dup_keys.insert(dup_key) {
-                        check_warnings.push(CheckWarning {
-                            kind: CheckWarningKind::DuplicateFont,
-                            status: "Duplicate Font".to_owned(),
-                            item: conflict.requested_name.clone(),
-                            detail: conflict.detail_message(),
-                            location: conflict.selected_path.display().to_string(),
-                        });
-                        duplicate_conflicts.push(conflict);
-                    }
-                }
-                if let Some(style_warn) = res.style_warning
-                    && seen_style_warns.insert(style_warn.clone())
-                {
-                    check_warnings.push(CheckWarning {
-                        kind: CheckWarningKind::FontCompatibility,
-                        status: "Style Fallback".to_owned(),
-                        item: spec.font_name.clone(),
-                        detail: style_warn,
-                        location: res.selected_match.canonical_path.display().to_string(),
-                    });
-                }
-
-                glyph_targets.push((
-                    spec.clone(),
-                    res.selected_match.canonical_path.clone(),
-                    res.selected_match.face_index,
-                    spec.font_name.clone(),
-                ));
-                matched_by_name
-                    .entry(spec.font_name.clone())
-                    .or_default()
-                    .push(res.selected_match);
-            }
-            None => {
-                if missing_seen.insert(spec.font_name.to_lowercase()) {
-                    missing_names.push(spec.font_name.clone());
-                }
-            }
-        }
-    }
-
-    // Remove names from missing/system sets if another weight/italic of that family was loaded locally
-    missing_names.retain(|name| {
-        let lower = name.to_lowercase();
-        !locally_loaded_names.contains(&lower)
-            && !system_aliases_set
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(name))
-    });
-    let system_aliases = system_aliases_set
-        .into_iter()
-        .filter(|name| !locally_loaded_names.contains(&name.to_lowercase()))
-        .collect::<Vec<_>>();
-
-    let mut resolve_report = ResolveReport {
-        matched: Vec::new(),
-        missing: missing_names,
-        unique_font_paths: Vec::new(),
-        duplicate_conflicts,
-    };
-
-    let mut seen_unique_paths = HashSet::new();
-    for (requested_name, mut matches) in matched_by_name {
-        matches.dedup_by(|a, b| {
-            a.relative_path == b.relative_path
-                && a.face_index == b.face_index
-                && a.matched_name == b.matched_name
-        });
-        for m in &matches {
-            let key = m.canonical_path.to_string_lossy().to_lowercase();
-            if seen_unique_paths.insert(key) {
-                resolve_report
-                    .unique_font_paths
-                    .push(m.canonical_path.clone());
-            }
-        }
-        resolve_report.matched.push(ResolvedFont {
-            requested_name,
-            matches,
-        });
-    }
-    resolve_report.unique_font_paths.sort();
+    let (resolve_report, system_aliases, glyph_targets) = resolve_required_specs(
+        &font_report.required_specs,
+        &query_session,
+        system_lib.as_deref(),
+        &mut check_warnings,
+    )?;
 
     if options.check_missing_glyphs {
         verify_glyph_coverage_with_cancel(
@@ -545,9 +410,202 @@ where
         resolve_report,
         load_summary,
         failed_subtitle_files: font_report.failed_files,
-        warnings: prepared.warnings,
         check_warnings,
     })
+}
+
+fn resolve_required_specs(
+    required_specs: &BTreeSet<FontSpecRequest>,
+    query_session: &crate::index::IndexQuerySession,
+    system_lib: Option<&crate::index::SystemFontLibrary>,
+    check_warnings: &mut Vec<CheckWarning>,
+) -> Result<(ResolveReport, Vec<String>, Vec<GlyphCheckTarget>)> {
+    let mut system_aliases_set = BTreeSet::<String>::new();
+    let mut locally_loaded_names = HashSet::<String>::new();
+    let mut matched_by_name: BTreeMap<String, Vec<FontMatch>> = BTreeMap::new();
+    let mut missing_names = Vec::<String>::new();
+    let mut missing_seen = HashSet::<String>::new();
+    let mut duplicate_conflicts = Vec::new();
+    let mut seen_dup_keys = HashSet::<(String, String)>::new();
+    let mut seen_style_warns = HashSet::<String>::new();
+    let mut glyph_targets = Vec::<GlyphCheckTarget>::new();
+
+    for spec in required_specs {
+        let sys_match =
+            system_lib.and_then(|lib| lib.match_spec(&spec.font_name, spec.weight, spec.is_italic));
+
+        // Avoid querying redb when a system font already provides an exact style match.
+        let local_res = if sys_match
+            .as_ref()
+            .is_some_and(|m| m.quality == StyleMatchQuality::ExactFace)
+        {
+            None
+        } else {
+            query_session.match_spec(spec)?
+        };
+
+        if let Some(sys_match) = sys_match {
+            let prefer_local = sys_match.quality < StyleMatchQuality::ExactFace
+                && local_res
+                    .as_ref()
+                    .is_some_and(|local| local.quality > sys_match.quality);
+
+            if !prefer_local {
+                record_system_match_warnings(
+                    spec,
+                    &sys_match,
+                    &mut seen_style_warns,
+                    check_warnings,
+                );
+                insert_ci_vec_or_set(&mut system_aliases_set, &spec.font_name);
+                glyph_targets.push(GlyphCheckTarget {
+                    spec: spec.clone(),
+                    font_path: sys_match.face.path,
+                    face_index: sys_match.face.face_index,
+                    display_name: spec.font_name.clone(),
+                });
+                continue;
+            }
+        }
+
+        let lower_name = spec.font_name.to_lowercase();
+        match local_res {
+            Some(res) => {
+                locally_loaded_names.insert(lower_name.clone());
+                if let Some(conflict) = res.duplicate_conflict {
+                    let dup_key = (lower_name, conflict.selected_relative_path.clone());
+                    if seen_dup_keys.insert(dup_key) {
+                        check_warnings.push(CheckWarning {
+                            kind: CheckWarningKind::DuplicateFont,
+                            status: "Duplicate Font".to_owned(),
+                            item: conflict.requested_name.clone(),
+                            detail: conflict.detail_message(),
+                            location: conflict.selected_path.display().to_string(),
+                        });
+                        duplicate_conflicts.push(conflict);
+                    }
+                }
+                if let Some(style_warn) = res.style_warning
+                    && seen_style_warns.insert(style_warn.clone())
+                {
+                    check_warnings.push(CheckWarning {
+                        kind: CheckWarningKind::FontCompatibility,
+                        status: "Style Fallback".to_owned(),
+                        item: spec.font_name.clone(),
+                        detail: style_warn,
+                        location: res.selected_match.canonical_path.display().to_string(),
+                    });
+                }
+
+                glyph_targets.push(GlyphCheckTarget {
+                    spec: spec.clone(),
+                    font_path: res.selected_match.canonical_path.clone(),
+                    face_index: res.selected_match.face_index,
+                    display_name: spec.font_name.clone(),
+                });
+                matched_by_name
+                    .entry(spec.font_name.clone())
+                    .or_default()
+                    .push(res.selected_match);
+            }
+            None => {
+                if missing_seen.insert(lower_name) {
+                    missing_names.push(spec.font_name.clone());
+                }
+            }
+        }
+    }
+
+    // Remove names from missing/system sets if another weight/italic of that family was loaded locally
+    missing_names.retain(|name| {
+        let lower = name.to_lowercase();
+        !locally_loaded_names.contains(&lower)
+            && !system_aliases_set
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(name))
+    });
+    let system_aliases = system_aliases_set
+        .into_iter()
+        .filter(|name| !locally_loaded_names.contains(&name.to_lowercase()))
+        .collect::<Vec<_>>();
+
+    let resolve_report = build_resolve_report(matched_by_name, missing_names, duplicate_conflicts);
+    Ok((resolve_report, system_aliases, glyph_targets))
+}
+
+fn record_system_match_warnings(
+    spec: &FontSpecRequest,
+    sys_match: &crate::index::SystemStyleMatch,
+    seen_style_warns: &mut HashSet<String>,
+    check_warnings: &mut Vec<CheckWarning>,
+) {
+    if sys_match.faux_bold_ineffective {
+        let msg = format!(
+            "Font '{}' uses \\b1 on heavy system face '{}' (weight {}), which cannot synthesize faux bold",
+            spec.font_name, sys_match.face.display_name, sys_match.face.weight_class
+        );
+        if seen_style_warns.insert(msg.clone()) {
+            check_warnings.push(CheckWarning {
+                kind: CheckWarningKind::FontCompatibility,
+                status: "Font Compat".to_owned(),
+                item: spec.font_name.clone(),
+                detail: msg,
+                location: "Windows Fonts".to_owned(),
+            });
+        }
+    } else if let Some(style_warn) = &sys_match.style_warning
+        && seen_style_warns.insert(style_warn.clone())
+    {
+        check_warnings.push(CheckWarning {
+            kind: CheckWarningKind::FontCompatibility,
+            status: "Style Fallback".to_owned(),
+            item: spec.font_name.clone(),
+            detail: style_warn.clone(),
+            location: "Windows Fonts".to_owned(),
+        });
+    }
+}
+
+fn build_resolve_report(
+    matched_by_name: BTreeMap<String, Vec<FontMatch>>,
+    missing: Vec<String>,
+    duplicate_conflicts: Vec<crate::index::DuplicateFontConflict>,
+) -> ResolveReport {
+    let mut resolve_report = ResolveReport {
+        matched: Vec::new(),
+        missing,
+        unique_font_paths: Vec::new(),
+        duplicate_conflicts,
+    };
+
+    let mut seen_unique_paths = HashSet::new();
+    for (requested_name, mut matches) in matched_by_name {
+        matches.sort_by(|a, b| {
+            a.relative_path
+                .cmp(&b.relative_path)
+                .then_with(|| a.face_index.cmp(&b.face_index))
+                .then_with(|| a.matched_name.cmp(&b.matched_name))
+        });
+        matches.dedup_by(|a, b| {
+            a.relative_path == b.relative_path
+                && a.face_index == b.face_index
+                && a.matched_name == b.matched_name
+        });
+        for m in &matches {
+            let key = m.canonical_path.to_string_lossy().to_lowercase();
+            if seen_unique_paths.insert(key) {
+                resolve_report
+                    .unique_font_paths
+                    .push(m.canonical_path.clone());
+            }
+        }
+        resolve_report.matched.push(ResolvedFont {
+            requested_name,
+            matches,
+        });
+    }
+    resolve_report.unique_font_paths.sort();
+    resolve_report
 }
 
 pub fn load_direct_font_files(
@@ -587,18 +645,66 @@ where
         bail!("no font files were provided");
     }
 
-    #[derive(Clone)]
-    struct DirectFontCandidate {
-        path: PathBuf,
-        aliases: Vec<String>,
-        primary_face_keys: Vec<(String, u16, bool, u16)>,
-        max_revision: u32,
-        modified_nanos: i64,
+    let (candidates, mut failed_fonts) = collect_direct_font_candidates(paths, cancel)?;
+    if candidates.is_empty() {
+        let details = failed_fonts
+            .iter()
+            .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bail!("no valid font files to load:\n{details}");
     }
 
-    let mut candidates = Vec::<DirectFontCandidate>::new();
-    let mut failed_fonts = Vec::new();
     let mut check_warnings = Vec::new();
+    let (valid_paths, mut aliases_by_path) =
+        arbitrate_direct_font_candidates(candidates, &mut check_warnings);
+
+    let load_summary = session
+        .load_fonts_with_progress_and_cancel(valid_paths, on_progress, cancel)
+        .context("failed to load font files")?;
+
+    if let Some(broadcast_warn) = &load_summary.broadcast_warning {
+        check_warnings.push(CheckWarning {
+            kind: CheckWarningKind::InputOrIndex,
+            status: "Broadcast Warning".to_owned(),
+            item: "WM_FONTCHANGE".to_owned(),
+            detail: broadcast_warn.clone(),
+            location: "Windows GDI".to_owned(),
+        });
+    }
+
+    let loaded_groups = load_summary
+        .loaded
+        .into_iter()
+        .map(|loaded| {
+            let aliases = aliases_by_path.remove(&loaded.path).unwrap_or_default();
+            (loaded.path, aliases)
+        })
+        .collect();
+    failed_fonts.extend(load_summary.failed);
+
+    Ok(DirectFontLoadOutcome {
+        loaded_groups,
+        failed_fonts,
+        check_warnings,
+    })
+}
+
+#[derive(Clone)]
+struct DirectFontCandidate {
+    path: PathBuf,
+    aliases: Vec<String>,
+    primary_face_keys: Vec<(String, u16, bool, u16)>,
+    max_revision: u32,
+    modified_nanos: i64,
+}
+
+fn collect_direct_font_candidates(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<(Vec<DirectFontCandidate>, Vec<FailedFont>)> {
+    let mut candidates = Vec::new();
+    let mut failed_fonts = Vec::new();
 
     for path in paths {
         check_cancelled(cancel)?;
@@ -610,47 +716,24 @@ where
             continue;
         }
 
-        let modified_nanos = fs::metadata(path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-
+        let modified_nanos = file_modified_nanos(path);
         match font::analyze_font_file(path) {
             Ok(analysis) => {
-                let mut aliases = Vec::new();
+                let aliases = analysis.summary_aliases(path);
                 let mut primary_face_keys = Vec::new();
                 let mut max_revision = 0u32;
 
                 for face in &analysis.faces {
                     max_revision = max_revision.max(face.font_revision);
-                    if let Some(family) = &face.family_name {
-                        push_unique_alias(&mut aliases, family.clone());
+                    if let Some(primary) = face.family_name.as_deref().or(face.full_name.as_deref())
+                    {
                         primary_face_keys.push((
-                            normalize_font_name(family),
-                            face.weight_class.unwrap_or(400),
+                            normalize_font_name(primary),
+                            face.weight_class,
                             face.is_italic,
                             face.width_class,
                         ));
-                    } else if let Some(full) = &face.full_name {
-                        push_unique_alias(&mut aliases, full.clone());
-                        primary_face_keys.push((
-                            normalize_font_name(full),
-                            face.weight_class.unwrap_or(400),
-                            face.is_italic,
-                            face.width_class,
-                        ));
-                    } else {
-                        for alias in &face.aliases {
-                            push_unique_alias(&mut aliases, alias.value.clone());
-                        }
                     }
-                }
-                if aliases.is_empty()
-                    && let Some(file_name) = path.file_name()
-                {
-                    aliases.push(file_name.to_string_lossy().into_owned());
                 }
 
                 candidates.push(DirectFontCandidate {
@@ -668,15 +751,13 @@ where
         }
     }
 
-    if candidates.is_empty() {
-        let details = failed_fonts
-            .iter()
-            .map(|failure| format!("{}: {}", failure.path.display(), failure.error))
-            .collect::<Vec<_>>()
-            .join("\n");
-        bail!("no valid font files to load:\n{details}");
-    }
+    Ok((candidates, failed_fonts))
+}
 
+fn arbitrate_direct_font_candidates(
+    mut candidates: Vec<DirectFontCandidate>,
+    check_warnings: &mut Vec<CheckWarning>,
+) -> (Vec<PathBuf>, BTreeMap<PathBuf, Vec<String>>) {
     // Arbitrate duplicate single-face / identical-face-set font files by higher version -> newer mtime
     candidates.sort_by(|a, b| {
         b.max_revision
@@ -730,35 +811,7 @@ where
         aliases_by_path.insert(cand.path, cand.aliases);
     }
 
-    let load_summary = session
-        .load_fonts_with_progress_and_cancel(valid_paths, on_progress, cancel)
-        .context("failed to load font files")?;
-
-    if let Some(broadcast_warn) = &load_summary.broadcast_warning {
-        check_warnings.push(CheckWarning {
-            kind: CheckWarningKind::InputOrIndex,
-            status: "Broadcast Warning".to_owned(),
-            item: "WM_FONTCHANGE".to_owned(),
-            detail: broadcast_warn.clone(),
-            location: "Windows GDI".to_owned(),
-        });
-    }
-
-    let loaded_groups = load_summary
-        .loaded
-        .into_iter()
-        .map(|loaded| {
-            let aliases = aliases_by_path.remove(&loaded.path).unwrap_or_default();
-            (loaded.path, aliases)
-        })
-        .collect();
-    failed_fonts.extend(load_summary.failed);
-
-    Ok(DirectFontLoadOutcome {
-        loaded_groups,
-        failed_fonts,
-        check_warnings,
-    })
+    (valid_paths, aliases_by_path)
 }
 
 pub fn load_direct_font_archive(

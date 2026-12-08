@@ -323,9 +323,16 @@ impl FontIndex {
     {
         check_cancelled(cancel)?;
         let root_path = canonicalize_font_root(root)?;
+        let root_text = path_to_db_text(&root_path);
+
         let meta = match self.read_meta_record() {
-            Ok(Some(meta)) => meta,
-            Ok(None) => {
+            Ok(Some(meta))
+                if meta.schema_version == SCHEMA_VERSION
+                    && paths_equal_text(&meta.root_path, &root_text) =>
+            {
+                meta
+            }
+            Ok(_) => {
                 return self.rebuild_root_with_cancel(
                     &root_path,
                     raw_font_paths,
@@ -345,17 +352,6 @@ impl FontIndex {
             }
             Err(error) => return Err(error),
         };
-
-        let root_text = path_to_db_text(&root_path);
-        if meta.schema_version != SCHEMA_VERSION || !paths_equal_text(&meta.root_path, &root_text) {
-            return self.rebuild_root_with_cancel(
-                &root_path,
-                raw_font_paths,
-                scan_warnings,
-                on_progress,
-                cancel,
-            );
-        }
 
         let mut summary = ScanSummary {
             root: root_path.clone(),
@@ -487,92 +483,20 @@ impl FontIndex {
         for font_path in font_paths {
             check_cancelled(cancel)?;
             let existed = remaining_paths.remove(&font_path.relative_path);
-
-            match fs::metadata(&font_path.path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if existed {
-                        if let Some(record) = forward_table
-                            .get(font_path.relative_path.as_str())
-                            .context("failed to read disappeared redb font index record")?
-                            .map(|value| decode::<FontFileIndexRecord>(value.value()))
-                            .transpose()?
-                        {
-                            removals.push((font_path.relative_path, record));
-                        }
-                    } else {
-                        summary.failed_files += 1;
-                        summary.warnings.push(format!(
-                            "failed to read metadata for {}: {error}",
-                            font_path.path.display()
-                        ));
-                    }
-                    processed_so_far += 1;
-                    on_progress(IndexProgress {
-                        processed_files: processed_so_far,
-                        total_files,
-                    });
-                }
-                Err(error) => {
-                    summary.failed_files += 1;
-                    summary.warnings.push(format!(
-                        "failed to read metadata for {}: {error}",
-                        font_path.path.display()
-                    ));
-                    if existed {
-                        summary.indexed_files += 1;
-                    }
-                    processed_so_far += 1;
-                    on_progress(IndexProgress {
-                        processed_files: processed_so_far,
-                        total_files,
-                    });
-                }
-                Ok(metadata) => {
-                    let file_size = metadata.len();
-                    let modified_at = metadata
-                        .modified()
-                        .map(system_time_to_unix_timestamp_nanos)
-                        .unwrap_or(0);
-                    let extension = FontExtension::from_ext(
-                        font_path
-                            .path
-                            .extension()
-                            .and_then(|value| value.to_str())
-                            .unwrap_or_default(),
-                    );
-
-                    let existing = if existed {
-                        forward_table
-                            .get(font_path.relative_path.as_str())
-                            .context("failed to read redb font index forward record")?
-                            .map(|value| decode::<FontFileIndexRecord>(value.value()))
-                            .transpose()?
-                    } else {
-                        None
-                    };
-
-                    match existing {
-                        Some(existing)
-                            if index_record_matches_file(
-                                &existing,
-                                file_size,
-                                modified_at,
-                                extension,
-                            ) =>
-                        {
-                            summary.skipped_unchanged_files += 1;
-                            summary.indexed_files += 1;
-                            processed_so_far += 1;
-                            on_progress(IndexProgress {
-                                processed_files: processed_so_far,
-                                total_files,
-                            });
-                        }
-                        existing => {
-                            to_analyze.push((font_path, existing));
-                        }
-                    }
-                }
+            let advanced = inspect_discovered_font(
+                font_path,
+                existed,
+                &forward_table,
+                summary,
+                &mut to_analyze,
+                &mut removals,
+            )?;
+            if advanced {
+                processed_so_far += 1;
+                on_progress(IndexProgress {
+                    processed_files: processed_so_far,
+                    total_files,
+                });
             }
         }
 
@@ -880,9 +804,9 @@ pub fn canonicalize_font_root(root: &Path) -> Result<PathBuf> {
     }
 
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    Ok(PathBuf::from(normalize_windows_verbatim_path(
-        &root.to_string_lossy(),
-    )))
+    Ok(PathBuf::from(
+        crate::model::strip_windows_verbatim_prefix(&root.to_string_lossy()).into_owned(),
+    ))
 }
 
 pub(super) fn read_meta_record_from_txn(
@@ -953,9 +877,10 @@ fn prepare_font_paths(
         let normalized_path = if path.strip_prefix(root).is_ok() {
             path.clone()
         } else if let Ok(canonical) = path.canonicalize() {
-            PathBuf::from(normalize_windows_verbatim_path(
-                &canonical.to_string_lossy(),
-            ))
+            PathBuf::from(
+                crate::model::strip_windows_verbatim_prefix(&canonical.to_string_lossy())
+                    .into_owned(),
+            )
         } else {
             path.clone()
         };
@@ -1113,8 +1038,9 @@ where
 }
 
 fn normalized_path_components_lower(path: &Path) -> Vec<String> {
-    let text = normalize_windows_verbatim_path(&path.to_string_lossy());
-    Path::new(&text)
+    let lossy = path.to_string_lossy();
+    let text = crate::model::strip_windows_verbatim_prefix(&lossy);
+    Path::new(text.as_ref())
         .components()
         .filter_map(|comp| match comp {
             Component::Prefix(p) => Some(p.as_os_str().to_string_lossy().to_lowercase()),
@@ -1194,16 +1120,86 @@ pub(super) fn relative_path_to_path_buf(relative_path: &str) -> PathBuf {
 }
 
 pub(super) fn path_to_db_text(path: &Path) -> String {
-    normalize_windows_verbatim_path(&path.to_string_lossy())
+    crate::model::strip_windows_verbatim_prefix(&path.to_string_lossy()).into_owned()
 }
 
-fn normalize_windows_verbatim_path(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
-        format!("\\\\{rest}")
-    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
-        rest.to_owned()
-    } else {
-        path.to_owned()
+fn inspect_discovered_font(
+    font_path: DiscoveredFontPath,
+    existed: bool,
+    forward_table: &redb::ReadOnlyTable<&str, &[u8]>,
+    summary: &mut ScanSummary,
+    to_analyze: &mut Vec<(DiscoveredFontPath, Option<FontFileIndexRecord>)>,
+    removals: &mut Vec<(String, FontFileIndexRecord)>,
+) -> Result<bool> {
+    match fs::metadata(&font_path.path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if existed {
+                if let Some(record) = forward_table
+                    .get(font_path.relative_path.as_str())
+                    .context("failed to read disappeared redb font index record")?
+                    .map(|value| decode::<FontFileIndexRecord>(value.value()))
+                    .transpose()?
+                {
+                    removals.push((font_path.relative_path, record));
+                }
+            } else {
+                summary.failed_files += 1;
+                summary.warnings.push(format!(
+                    "failed to read metadata for {}: {error}",
+                    font_path.path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) => {
+            summary.failed_files += 1;
+            summary.warnings.push(format!(
+                "failed to read metadata for {}: {error}",
+                font_path.path.display()
+            ));
+            if existed {
+                summary.indexed_files += 1;
+            }
+            Ok(true)
+        }
+        Ok(metadata) => {
+            let file_size = metadata.len();
+            let modified_at = metadata
+                .modified()
+                .map(system_time_to_unix_timestamp_nanos)
+                .unwrap_or(0);
+            let extension = FontExtension::from_ext(
+                font_path
+                    .path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default(),
+            );
+
+            let existing = if existed {
+                forward_table
+                    .get(font_path.relative_path.as_str())
+                    .context("failed to read redb font index forward record")?
+                    .map(|value| decode::<FontFileIndexRecord>(value.value()))
+                    .transpose()?
+            } else {
+                None
+            };
+
+            match existing {
+                Some(existing)
+                    if index_record_matches_file(&existing, file_size, modified_at, extension) =>
+                {
+                    summary.skipped_unchanged_files += 1;
+                    summary.indexed_files += 1;
+                    Ok(true)
+                }
+                existing => {
+                    to_analyze.push((font_path, existing));
+                    Ok(false)
+                }
+            }
+        }
     }
 }
 
